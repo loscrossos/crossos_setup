@@ -16,6 +16,8 @@ sudo apt install -y apt-transport-https libssl-dev libffi-dev
 
 
 #GPU DRIVER
+#Ensure the driver monitor is installed. Ubuntu 26.06 got rid of it.
+sudo apt install -y software-properties-gtk
 # Autoinstall the best available drivers. for example if you have a nvidia gpu: the tested proprietary drivers
 sudo ubuntu-drivers autoinstall
 
