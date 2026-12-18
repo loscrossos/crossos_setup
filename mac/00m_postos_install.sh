@@ -13,7 +13,8 @@ sudo echo enter password again:
 
 
 #download and run brew installer in silent mode
-script -q /dev/null /bin/bash -c 'sudo -v && NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
+unset HOMEBREW_ASK
+script -q /dev/null /bin/bash -c 'sudo -v && NONINTERACTIVE=1 HOMEBREW_NO_ASK=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
 
 #NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
 

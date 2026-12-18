@@ -2,6 +2,9 @@
 # Silently install (or upgrade to) the latest version of AltTab (Windows-like Alt+Tab switcher for macOS).
 # Source: https://github.com/lwouis/alt-tab-macos
 
+# Disable Homebrew interactive confirmation prompts (default ask mode since Homebrew 6.0+)
+unset HOMEBREW_ASK
+export HOMEBREW_NO_ASK=1
 export HOMEBREW_NO_ENV_HINTS=1
 export NONINTERACTIVE=1
 
