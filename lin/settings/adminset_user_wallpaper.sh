@@ -47,19 +47,33 @@ WALLPAPER_DEST="$WALLPAPER_DIR/admin_set_wallpaper_$(date +%s).$FILE_EXT"
 cp "$WALLPAPER_PATH" "$WALLPAPER_DEST"
 chown "$USERNAME:$USERNAME" "$WALLPAPER_DEST"
 
+# Detect Plasma 6 (Kubuntu 26.04) vs Plasma 5 (Kubuntu 24.04)
+if command -v kwriteconfig6 >/dev/null 2>&1; then
+    KWRITECONFIG="kwriteconfig6"
+elif command -v kwriteconfig5 >/dev/null 2>&1; then
+    KWRITECONFIG="kwriteconfig5"
+else
+    echo "Error: Neither kwriteconfig6 nor kwriteconfig5 found" >&2
+    exit 1
+fi
+
 # Set wallpaper configuration
-sudo -u "$USERNAME" dbus-launch kwriteconfig5 --file "$USER_HOME/.config/plasma-org.kde.plasma.desktop-appletsrc" \
+sudo -u "$USERNAME" dbus-launch "$KWRITECONFIG" --file "$USER_HOME/.config/plasma-org.kde.plasma.desktop-appletsrc" \
     --group Containments --group 1 --group Wallpaper --group org.kde.image --group General \
     --key Image "file://$WALLPAPER_DEST"
 
 # Set for lockscreen too
-sudo -u "$USERNAME" dbus-launch kwriteconfig5 --file "$USER_HOME/.config/kscreenlockerrc" \
+sudo -u "$USERNAME" dbus-launch "$KWRITECONFIG" --file "$USER_HOME/.config/kscreenlockerrc" \
     --group Greeter --group Wallpaper --group org.kde.image --group General \
     --key Image "file://$WALLPAPER_DEST"
 
 # Refresh Plasma
-pkill -u "$USERNAME" plasmashell
-sudo -u "$USERNAME" kstart5 plasmashell >/dev/null 2>&1 &
+if [ "$KWRITECONFIG" = "kwriteconfig6" ]; then
+    sudo -u "$USERNAME" plasmashell --replace >/dev/null 2>&1 &
+else
+    pkill -u "$USERNAME" plasmashell
+    sudo -u "$USERNAME" kstart5 plasmashell >/dev/null 2>&1 &
+fi
 
 echo "Wallpaper set successfully for user $USERNAME"
 echo "New wallpaper location: $WALLPAPER_DEST"

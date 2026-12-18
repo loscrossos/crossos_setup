@@ -1,6 +1,9 @@
+#!/bin/bash
 
 #CUDA
 # NVIDIA AI PROGRAMMING TOOLKIT
+SCRIPT_DIR="$(dirname "$0")"
+
 # Function to get base Ubuntu version even for Linux Mint
 get_ubuntu_base_version() {
   if [ -f /etc/os-release ]; then
@@ -19,6 +22,9 @@ get_ubuntu_base_version() {
             ;;
           noble)
             echo "24.04"
+            ;;
+          resolute)
+            echo "26.04"
             ;;
           *)
             echo "unknown"
@@ -49,7 +55,11 @@ case "$VERSION_ID" in
     ;;
   "24.04")
     echo "Detected Ubuntu 24.04 based system"
-    sudo ./installers/lin2404_install_nvidiatk.sh 
+    sudo "${SCRIPT_DIR}/lin_install_nvidiatk.sh" ubuntu2404
+    ;;
+  "26.04")
+    echo "Detected Ubuntu 26.04 based system"
+    sudo "${SCRIPT_DIR}/lin_install_nvidiatk.sh" ubuntu2604
     ;;
   *)
     echo "Unsupported or unrecognized Ubuntu version: $VERSION_ID"

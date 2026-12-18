@@ -7,14 +7,17 @@ commands_to_check=(
   "cmake --version      #Critical"
 
 
-  "python3.9 --version  #Critical"
+  "python3 --version    #Critical"
   "python3.10 --version #Critical"
   "python3.11 --version #Critical"
   "python3.12 --version #Critical"
   "python3.13 --version #Critical"
+  "python3.14 --version #Critical"
   "wget --version       #Critical"
   "curl --version       #Critical"
   "git --version        #Critical"
+  "git lfs --version    #Critical"
+  "git xet --version    #Optional"
   "gh --version         #Optional"
   "ffmpeg -version      #Optional"
   "espeak-ng --version  #Optional"

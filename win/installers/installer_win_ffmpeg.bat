@@ -3,7 +3,7 @@
 rem https://github.com/microsoft/winget-pkgs/issues/120360
 
 echo "installing Ffmpeg"
-%userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=Gyan.FFmpeg.Shared --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
+%userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=Gyan.FFmpeg.Shared -e --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
 
 echo "Ffmpeg: fixing potential access bug"
 rem this line fixes a bug in winget installer. google winget cli issue 4172

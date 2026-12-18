@@ -153,8 +153,8 @@ user_dev_install.bat
 
 From an admin acccount:
 ```
-./06m_install_dev_core_setup.sh
-./07m_install_dev_ide.sh
+./06l_install_dev_core_setup.sh
+./07l_install_dev_ide.sh
 ```
 reboot your system and from the intended developer account call the last script:
 ```

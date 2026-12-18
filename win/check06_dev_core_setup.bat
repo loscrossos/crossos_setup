@@ -2,7 +2,7 @@
 setlocal enabledelayedexpansion
 chcp 65001 >nul 2>&1
 :: Define checks
-set count=17
+set count=20
 
  
 set "name[0]=Critical:MSVC      "
@@ -50,50 +50,65 @@ set "type[8]=exec"
 set "item[8]=py -3.13 --version"
 
 
-set "name[9]=Critical:wget-cli  "
+set "name[9]=Critical:python3.14"
 set "type[9]=exec"
-set "item[9]=wget --version"
+set "item[9]=py -3.14 --version"
 
 
-set "name[10]=Critical:git       "
+set "name[10]=Critical:wget-cli  "
 set "type[10]=exec"
-set "item[10]=git --version"
+set "item[10]=wget --version"
 
 
-set "name[11]=Optional:gh-cli    "
+set "name[11]=Critical:git       "
 set "type[11]=exec"
-set "item[11]=gh --version"
+set "item[11]=git --version"
 
 
-set "name[12]=Optional:ffmpeg    "
+set "name[12]=Critical:git-lfs   "
 set "type[12]=exec"
-set "item[12]=ffmpeg --version"
+set "item[12]=git lfs --version"
 
 
-
-set "name[13]=Optional:espeak-ng "
+set "name[13]=Optional:git-xet   "
 set "type[13]=exec"
-set "item[13]=espeak-ng --version"
+set "item[13]=git xet --version"
 
 
-
-set "name[14]=Adviced: VS-Code   "
+set "name[14]=Optional:gh-cli    "
 set "type[14]=exec"
-set "item[14]=code --version"
+set "item[14]=gh --version"
 
 
-
-
-set "name[15]=Adviced: VS-Codium "
+set "name[15]=Optional:ffmpeg    "
 set "type[15]=exec"
-set "item[15]=codium --version"
+set "item[15]=ffmpeg -version"
 
 
 
-
-set "name[16]=Adviced: AGsearch  "
+set "name[16]=Optional:espeak-ng "
 set "type[16]=exec"
-set "item[16]=ag --version"
+set "item[16]=espeak-ng --version"
+
+
+
+set "name[17]=Adviced: VS-Code   "
+set "type[17]=exec"
+set "item[17]=code --version"
+
+
+
+
+set "name[18]=Adviced: VS-Codium "
+set "type[18]=exec"
+set "item[18]=codium --version"
+
+
+
+
+set "name[19]=Adviced: AGsearch  "
+set "type[19]=exec"
+set "item[19]=ag --version"
 
 
 
@@ -129,9 +144,8 @@ set /a i+=1
 goto loop
 
 :endloop
-rem echo Summary:
-rem echo   [OK] Successful: %success%
-rem echo   [X] Failed:     %fail%
+echo.
+echo Summary:  ✅: %success%,  ❌: %fail%
 endlocal
 exit /b
 

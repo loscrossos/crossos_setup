@@ -1,4 +1,4 @@
-rem v1.0
+rem v1.1
 REM  space needed for this installation is about 19GB on a feshly installed machine. if you already have some packages it might be less
 
 REM ENSURE ADMIN MODE
@@ -10,6 +10,8 @@ if %errorlevel% neq 0 (
     powershell -Command "Start-Process '%~f0' -Verb RunAs"
     exit /b
 )
+rem ensure working directory is the script's directory (UAC elevation defaults to C:\Windows\System32)
+cd /d "%~dp0"
 
 
 
@@ -48,8 +50,7 @@ REM 2.8GB
 %userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=Microsoft.VisualStudio.2022.BuildTools --force --override "--wait --passive --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --add  Microsoft.VisualStudio.Component.VC.CMake.Project"  -e  --silent --accept-package-agreements --accept-source-agreements --source winget
 
 
-REM INSTALL GPU DRIVER AND CUDA TOOLKIT - 13.64GB
-REM  windows defaults to 560.94, current nvidia latest is 572.60, installed with CUDA is: 571.96
+REM INSTALL GPU DRIVER AND CUDA TOOLKIT
 %userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=Nvidia.CUDA -e --silent --accept-package-agreements --accept-source-agreements --source winget
 
 
@@ -66,8 +67,10 @@ REM  25mb
 %userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=Python.Python.3.12 -e  --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
 REM 26mb
 %userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=Python.Python.3.13 -e  --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
+REM 27mb
+%userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=Python.Python.3.14 -e  --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
 rem install global shortcut for python3 as expected by some scripts across OSes
-mklink c:\windows\python3.exe c:\windows\py.exe
+if not exist c:\windows\python3.exe mklink c:\windows\python3.exe c:\windows\py.exe
 
 REM WGET
 %userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=JernejSimoncic.Wget -e  --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
@@ -76,18 +79,18 @@ icacls "C:\Program Files\WinGet\Packages\*" /grant "BUILTIN\Users:(RX)"
 
 rem CURL comes pre-installed in w11
 
-call installers\installer_win_git.bat
+call "%~dp0installers\installer_win_git.bat"
 
 REM GITHUB CLI 13mb
 %userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id GitHub.cli -e --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
 
 
 REM FFMPEG 169mb
-call installers\installer_win_ffmpeg.bat
+call "%~dp0installers\installer_win_ffmpeg.bat"
 
 rem SILVERSEARCHER ultra fast code search tool
 rem from https://github.com/ggreer/the_silver_searcher
-%userprofile%\AppData\Local\Microsoft\WindowsApps\winget install "The Silver Searcher"  --silent --accept-package-agreements --accept-source-agreements  --source winget
+%userprofile%\AppData\Local\Microsoft\WindowsApps\winget install --id=JFLarvoire.Ag -e --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget
 
 rem ESPEAKNG
 rem requires UAC

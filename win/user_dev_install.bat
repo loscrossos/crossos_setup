@@ -3,6 +3,9 @@ REM show file extensions
 REM  only current user
 reg add "HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /v "HideFileExt" /t REG_DWORD /d 0 /f
 
+REM configure git-xet for this user account if installed (writes to ~/.gitconfig)
+where git-xet >nul 2>&1 && git xet install
+
 
 
 

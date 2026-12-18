@@ -1,3 +1,4 @@
+#!/bin/bash
 #v1.0
 echo crossos setup: Brew installer. Runs this as admin. Enter password twice for silent setup.
 sudo echo enter password again:

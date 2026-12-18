@@ -1,22 +1,25 @@
 #!/bin/bash
-#v1.0
+#v1.1
 #DEV Mode not needed on Linux
+# Note: This setup intentionally avoids snaps (snap-free Linux setup).
+
+SCRIPT_DIR="$(dirname "$0")"
 
 #EXTEND SLEEP SETTINGS
-./installers/linux_setup_sleeptime.sh
+"${SCRIPT_DIR}/installers/linux_setup_sleeptime.sh"
  
 
 #COMPILER TOOLS
 sudo apt install -y build-essential cmake
 #these were likely installed by build-essential but we make sure.
 sudo apt install -y gcc make perl dkms linux-headers-$(uname -r)
-#those are needed for development libraries
-sudo apt install -y apt-transport-https libssl-dev libffi-dev
+#those are needed for development libraries and PPAs/installers
+sudo apt install -y apt-transport-https libssl-dev libffi-dev software-properties-common unzip
 
 
 
 #GPU DRIVER
-#Ensure the driver monitor is installed. Ubuntu 26.06 got rid of it.
+#Ensure the driver monitor is installed. Ubuntu 26.04 got rid of it.
 sudo apt install -y software-properties-gtk
 # Autoinstall the best available drivers. for example if you have a nvidia gpu: the tested proprietary drivers
 sudo ubuntu-drivers autoinstall
@@ -25,12 +28,12 @@ sudo ubuntu-drivers autoinstall
 sudo nvidia-smi -pm 1
 
 
-./installers/install_cuda.sh
+"${SCRIPT_DIR}/installers/install_cuda.sh"
 
 
 
 #PYTHON
-#for python old versions
+#for python old/alternate versions
 #from here: https://askubuntu.com/questions/1398568/installing-python-who-is-deadsnakes-and-why-should-i-trust-them
 sudo add-apt-repository -y ppa:deadsnakes/ppa
 sudo apt update
@@ -40,6 +43,7 @@ sudo apt install -y python3.10 python3.10-venv python3.10-distutils python3.10-d
 sudo apt install -y python3.11 python3.11-venv python3.11-distutils python3.11-dev
 sudo apt install -y python3.12 python3.12-dev python3.12-venv
 sudo apt install -y python3.13 python3.13-venv python3.13-dev
+sudo apt install -y python3.14 python3.14-venv python3.14-dev
 sudo apt install -y python3-pip python-is-python3 
 
 
@@ -64,7 +68,10 @@ sudo git config --system core.autocrlf input
 
 #GIT LFS
 sudo apt install -y git-lfs
-git lfs install
+sudo git lfs install --system
+
+#GIT XET (Hugging Face plugin for large files in AI repos; installs binary to /usr/local/bin, snap-free)
+curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/huggingface/xet-core/refs/heads/main/git_xet/install.sh | sh
 
 
 #GITHUB CLI

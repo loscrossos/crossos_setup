@@ -1,3 +1,9 @@
+#!/bin/bash
+
+# configure git-xet for this user account if installed (writes to ~/.gitconfig)
+if command -v git-xet &> /dev/null; then
+  git xet install
+fi
 
 #setup code and codium with plugins
 

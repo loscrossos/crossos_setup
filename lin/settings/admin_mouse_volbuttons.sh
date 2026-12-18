@@ -1,4 +1,6 @@
+#!/bin/bash
 #on kubuntu i have my extra mouse keys: Button 9 is up and 8 is down. I want a script that sets this for the whole system using a configfile on  on kubuntu to be volume up and down
+# NOTE: /usr/share/X11/xorg.conf.d applies to X11 sessions only (not Wayland, which is the default on Kubuntu/Ubuntu 26.04).
 
 sudo tee /usr/share/X11/xorg.conf.d/90-logitech-m705-volume.conf << 'EOF'
 Section "InputClass"
