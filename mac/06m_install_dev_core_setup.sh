@@ -19,6 +19,10 @@ sudo pmset -c displaysleep 30
 "$(dirname "$0")/settings/admin_mouse_scroll_windows.sh"
 
 
+#AUTO-HIDE TOP MENU BAR (FOR ALL USERS)
+"$(dirname "$0")/settings/admin_autohide_menubar.sh"
+
+
 #ALT-TAB (WINDOWS-LIKE WINDOW SWITCHER FOR ALL USERS)
 "$(dirname "$0")/installers/install_app_alttab.sh"
 
