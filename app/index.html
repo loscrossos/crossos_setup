@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CrossOS Setup — Control Center</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <rect x="2.5" y="2.5" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.95"/>
+            <rect x="13" y="2.5" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.6"/>
+            <rect x="2.5" y="13" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.6"/>
+            <rect x="13" y="13" width="8.5" height="8.5" rx="2.2" stroke="currentColor" stroke-width="2.2"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">CrossOS Setup</div>
+          <div class="brand-sub" id="osSummary">Detecting operating system…</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="btn btn-ghost btn-sm" id="btnImportJson" title="Import setup profile JSON">Import JSON</button>
+        <input type="file" id="fileImportJson" accept=".json,application/json" hidden />
+        <button class="btn btn-ghost btn-sm" id="btnExportJson" title="Export current selections as JSON">Export JSON</button>
+        <button class="btn btn-ghost btn-sm" id="btnRescan" title="Re-scan installed software, settings & users">
+          <span class="spin-icon" id="rescanIcon">↻</span> Re-Scan
+        </button>
+        <button class="btn btn-icon" id="btnTheme" title="Toggle Light / Dark theme" aria-label="Toggle theme">◐</button>
+      </div>
+    </header>
+
+    <!-- System Health Strip -->
+    <section class="health-bar" id="healthBar">
+      <div class="health-pills" id="healthPills"></div>
+    </section>
+
+    <!-- Warnings Banner -->
+    <section class="warnings-banner hidden" id="warningsBanner"></section>
+
+    <!-- 3-Step Guided Stepper -->
+    <nav class="stepper" aria-label="Setup Steps">
+      <button class="step-tab active" data-step="1">
+        <span class="step-num">1</span>
+        <span class="step-label">System &amp; Apps</span>
+        <span class="step-badge" id="badgeApps">0</span>
+      </button>
+      <div class="step-connector"></div>
+      <button class="step-tab" data-step="2">
+        <span class="step-num">2</span>
+        <span class="step-label">Users &amp; Per-User</span>
+        <span class="step-badge" id="badgeUsers">0</span>
+      </button>
+      <div class="step-connector"></div>
+      <button class="step-tab" data-step="3">
+        <span class="step-num">3</span>
+        <span class="step-label">Review &amp; Run</span>
+        <span class="step-badge" id="badgePlan">0</span>
+      </button>
+    </nav>
+
+    <!-- Main Content -->
+    <main class="main-content">
+      <!-- STEP 1: System & Apps -->
+      <section class="step-panel active" id="step1">
+        <div class="toolbar">
+          <div class="preset-group">
+            <span class="toolbar-label">Presets:</span>
+            <button class="chip chip-preset" data-preset="ai_dev">AI / Python Dev (Full)</button>
+            <button class="chip chip-preset" data-preset="desktop">Day-to-Day Desktop</button>
+            <button class="chip chip-preset" data-preset="recommended">Missing Recommended</button>
+            <button class="chip chip-preset" data-preset="none">Clear All</button>
+          </div>
+          <div class="filter-group">
+            <label class="toggle-inline">
+              <input type="checkbox" id="chkHideInstalled" />
+              <span>Hide installed</span>
+            </label>
+            <div class="search-box">
+              <input type="search" id="searchApps" placeholder="Filter apps &amp; settings…" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Linux Snap Cleanup Panel (hidden on Win/Mac) -->
+        <div class="snap-card hidden" id="snapSection"></div>
+
+        <!-- Dynamic Category Sections -->
+        <div id="catalogContainer"></div>
+      </section>
+
+      <!-- STEP 2: Users & Per-User Setup -->
+      <section class="step-panel" id="step2">
+        <div class="users-layout">
+          <div class="card create-user-card">
+            <div class="card-header">
+              <div>
+                <h2>Create Standard User Account</h2>
+                <p class="muted" id="createUserHint">Creates a non-admin local account for everyday work and development.</p>
+              </div>
+              <span class="pill pill-accent hidden" id="winDebloatPill">Auto-Debloats Account</span>
+            </div>
+            <form id="createUserForm" class="create-user-form" autocomplete="off">
+              <div class="field">
+                <label for="newUsername">Username</label>
+                <input type="text" id="newUsername" placeholder="e.g. devuser" required />
+              </div>
+              <div class="field">
+                <label for="newPassword">Password</label>
+                <input type="password" id="newPassword" placeholder="Enter password" required />
+              </div>
+              <div class="field">
+                <label for="newPasswordConfirm">Confirm Password</label>
+                <input type="password" id="newPasswordConfirm" placeholder="Repeat password" required />
+              </div>
+              <div class="field field-submit">
+                <button type="submit" class="btn btn-primary" id="btnCreateUser">+ Create User</button>
+              </div>
+            </form>
+            <div class="form-msg hidden" id="createUserMsg"></div>
+          </div>
+
+          <div class="section-header-row">
+            <div>
+              <h2>Local Users &amp; Per-User Scripts</h2>
+              <p class="muted">Select which user-level scripts and settings should run for each account.</p>
+            </div>
+          </div>
+
+          <div class="users-grid" id="usersContainer"></div>
+        </div>
+      </section>
+
+      <!-- STEP 3: Review & Run -->
+      <section class="step-panel" id="step3">
+        <div class="review-header card">
+          <div class="review-summary">
+            <h2 id="runTitle">Execution Plan Preview</h2>
+            <p class="muted" id="runSubtitle">Review every command before running. System sleep is automatically inhibited while setup executes.</p>
+          </div>
+          <div class="review-actions">
+            <button class="btn btn-ghost btn-sm" id="btnToggleCommands">Show Commands</button>
+            <button class="btn btn-ghost btn-sm hidden" id="btnDownloadLog">Download Log</button>
+            <button class="btn btn-warning btn-sm hidden" id="btnRetryFailed">Retry Failed Only</button>
+            <button class="btn btn-danger btn-sm hidden" id="btnCancelRun">Cancel</button>
+            <button class="btn btn-primary" id="btnStartRun">Start Setup</button>
+          </div>
+        </div>
+
+        <div class="progress-wrap hidden" id="progressWrap">
+          <div class="progress-meta">
+            <span id="progressText">0 / 0 completed</span>
+            <span id="progressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="reboot-banner hidden" id="rebootBanner">
+          <div>
+            <strong>Reboot Recommended</strong> — Some installed tools (e.g., drivers, SDKs, PATH or system settings) take full effect after restarting your computer.
+          </div>
+          <button class="btn btn-ghost btn-sm" id="btnPostRescan">Re-Scan &amp; Verify Now</button>
+        </div>
+
+        <div class="plan-list" id="planList"></div>
+
+        <!-- Live Terminal Drawer -->
+        <div class="console-card">
+          <div class="console-header">
+            <div class="console-title">
+              <span class="dot" id="consoleDot"></span>
+              <span>Live Output Console</span>
+              <span class="muted" id="logCount">(0 lines)</span>
+            </div>
+            <div class="console-controls">
+              <input type="search" id="logFilter" class="console-filter" placeholder="Filter logs…" />
+              <label class="toggle-inline">
+                <input type="checkbox" id="chkAutoScroll" checked />
+                <span>Auto-scroll</span>
+              </label>
+            </div>
+          </div>
+          <pre class="console-body" id="consoleBody">Ready. Click "Start Setup" to begin.</pre>
+        </div>
+      </section>
+    </main>
+
+    <!-- Sticky Footer Action Bar -->
+    <footer class="bottom-bar">
+      <div class="bottom-summary" id="bottomSummary">0 items selected</div>
+      <div class="bottom-actions">
+        <button class="btn btn-ghost hidden" id="btnPrevStep">← Back</button>
+        <button class="btn btn-primary" id="btnNextStep">Next: Users →</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

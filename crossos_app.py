@@ -1,0 +1,2312 @@
+#!/usr/bin/env python3
+"""
+CrossOS Setup — Zero-Dependency Central Web Application
+Runs on Python 3.8+ using only the Python standard library.
+Provides OS detection, installed-app scanning, grouped installers (System Settings,
+Linux Snap Cleanup, Base Developer, IDE, Day-to-Day Tools), user creation/deletion,
+per-user script assignment, dry-run plan preview, live SSE logs, sleep inhibition,
+and post-install re-scan verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import glob
+import http.server
+import json
+import os
+import platform
+import queue
+import re
+import secrets
+import shutil
+import socket
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import webbrowser
+from datetime import datetime
+from pathlib import Path
+
+APP_VERSION = "1.0.0"
+REPO_ROOT = Path(__file__).resolve().parent
+APP_DIR = REPO_ROOT / "app"
+
+
+# ---------------------------------------------------------------------------
+# OS & Environment Helpers
+# ---------------------------------------------------------------------------
+
+def detect_os_key() -> str:
+    sys_name = platform.system().lower()
+    if sys_name == "windows":
+        return "windows"
+    if sys_name == "darwin":
+        return "macos"
+    return "linux"
+
+
+OS_KEY = detect_os_key()
+
+
+def run_quick(cmd, timeout: int = 12, env=None) -> tuple[int, str, str]:
+    """Run a short detection command safely without raising."""
+    try:
+        kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": timeout,
+        }
+        if env is not None:
+            kwargs["env"] = env
+        if OS_KEY == "windows":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        p = subprocess.run(cmd, **kwargs)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except Exception as exc:
+        return -1, "", str(exc)
+
+
+def get_winget_exe() -> str:
+    if OS_KEY != "windows":
+        return "winget"
+    candidate = Path(os.environ.get("USERPROFILE", "")) / "AppData" / "Local" / "Microsoft" / "WindowsApps" / "winget.exe"
+    if candidate.exists():
+        return str(candidate)
+    found = shutil.which("winget")
+    return found or "winget"
+
+
+def get_brew_exe() -> str:
+    for path in ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"):
+        if os.path.exists(path):
+            return path
+    return shutil.which("brew") or "brew"
+
+
+def is_admin() -> bool:
+    if OS_KEY == "windows":
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    if OS_KEY == "linux":
+        return os.geteuid() == 0
+    # macOS: admin user should NOT run as root (Homebrew forbids root),
+    # instead check membership in the 'admin' group.
+    if os.geteuid() == 0:
+        return True
+    rc, out, _ = run_quick(["id", "-Gn"])
+    return rc == 0 and "admin" in out.split()
+
+
+def get_brew_user() -> str | None:
+    """On macOS, if accidentally invoked via sudo, find the real admin user for brew."""
+    if OS_KEY == "macos" and os.geteuid() == 0:
+        return os.environ.get("SUDO_USER") or None
+    return None
+
+
+def detect_linux_de() -> str:
+    if OS_KEY != "linux":
+        return ""
+    desktop = (
+        os.environ.get("XDG_CURRENT_DESKTOP", "")
+        + " "
+        + os.environ.get("DESKTOP_SESSION", "")
+    ).lower()
+    if "kde" in desktop or "plasma" in desktop or shutil.which("plasmashell") or shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5"):
+        if "gnome" not in desktop:
+            return "KDE Plasma"
+    if "gnome" in desktop or "ubuntu" in desktop or shutil.which("gnome-shell"):
+        return "GNOME"
+    return "Linux Desktop"
+
+
+def detect_gpu() -> tuple[str, bool]:
+    """Return (gpu_label, has_nvidia)."""
+    if OS_KEY == "windows":
+        rc, out, _ = run_quick([
+            "powershell", "-NoProfile", "-Command",
+            "(Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name) -join ', '"
+        ], timeout=10)
+        if rc == 0 and out:
+            return out, ("nvidia" in out.lower())
+        return "Unknown GPU", False
+    if OS_KEY == "macos":
+        arch = platform.machine().lower()
+        if arch in ("arm64", "aarch64"):
+            return "Apple Silicon (Metal)", False
+        rc, out, _ = run_quick(["system_profiler", "SPDisplaysDataType"], timeout=10)
+        m = re.search(r"Chipset Model:\s*(.+)", out)
+        return (m.group(1).strip() if m else "macOS GPU"), False
+    # Linux
+    if shutil.which("nvidia-smi"):
+        rc, out, _ = run_quick(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], timeout=6)
+        if rc == 0 and out:
+            return out.splitlines()[0].strip(), True
+    if shutil.which("lspci"):
+        rc, out, _ = run_quick(["lspci"], timeout=6)
+        gpus = [line.split(":", 2)[-1].strip() for line in out.splitlines() if "VGA" in line or "3D controller" in line]
+        if gpus:
+            joined = ", ".join(gpus)
+            return joined, ("nvidia" in joined.lower())
+    return "Integrated / Unknown GPU", False
+
+
+def get_system_info() -> dict:
+    arch_raw = platform.machine().lower()
+    arch = "arm64" if arch_raw in ("arm64", "aarch64") else ("x64" if arch_raw in ("amd64", "x86_64") else arch_raw)
+
+    os_pretty = platform.platform()
+    os_version = platform.version()
+    if OS_KEY == "windows":
+        rc, out, _ = run_quick([
+            "powershell", "-NoProfile", "-Command",
+            "$o = Get-CimInstance Win32_OperatingSystem; \"$($o.Caption) ($($o.Version))\""
+        ], timeout=8)
+        if rc == 0 and out:
+            os_pretty = out
+    elif OS_KEY == "macos":
+        rc, ver, _ = run_quick(["sw_vers", "-productVersion"])
+        rc2, name, _ = run_quick(["sw_vers", "-productName"])
+        if rc == 0 and ver:
+            os_version = ver
+            os_pretty = f"{name or 'macOS'} {ver}"
+    else:
+        os_release = Path("/etc/os-release")
+        if os_release.exists():
+            txt = os_release.read_text(encoding="utf-8", errors="replace")
+            m_name = re.search(r'^PRETTY_NAME="?([^"\n]+)"?', txt, re.M)
+            m_ver = re.search(r'^VERSION_ID="?([^"\n]+)"?', txt, re.M)
+            if m_name:
+                os_pretty = m_name.group(1)
+            if m_ver:
+                os_version = m_ver.group(1)
+
+    gpu_name, has_nvidia = detect_gpu()
+
+    # Free disk space on system drive
+    disk_target = os.environ.get("SystemDrive", "C:") + "\\" if OS_KEY == "windows" else "/"
+    try:
+        du = shutil.disk_usage(disk_target)
+        free_gb = round(du.free / (1024 ** 3), 1)
+        total_gb = round(du.total / (1024 ** 3), 1)
+    except Exception:
+        free_gb, total_gb = 0.0, 0.0
+
+    # Package manager health
+    if OS_KEY == "windows":
+        wg = get_winget_exe()
+        rc, out, _ = run_quick([wg, "--version"], timeout=8)
+        pkg_mgr = {"name": "winget", "available": rc == 0, "version": out if rc == 0 else "not found"}
+    elif OS_KEY == "macos":
+        brew = get_brew_exe()
+        rc, out, _ = run_quick([brew, "--version"], timeout=8)
+        pkg_mgr = {"name": "Homebrew", "available": rc == 0, "version": out.splitlines()[0] if rc == 0 and out else "not found"}
+    else:
+        rc, out, _ = run_quick(["apt", "--version"], timeout=6)
+        pkg_mgr = {"name": "apt", "available": rc == 0, "version": out.splitlines()[0] if rc == 0 and out else "not found"}
+
+    warnings = []
+    if free_gb and free_gb < 25:
+        warnings.append(f"Low disk space ({free_gb} GB free). Full developer setup (especially CUDA/MSVC) can need 20+ GB.")
+    if OS_KEY == "windows" and not is_admin():
+        warnings.append("Not running as Administrator — machine-wide installs and user management will fail. Relaunch elevated.")
+    if OS_KEY == "linux" and os.geteuid() != 0:
+        warnings.append("Not running with root/sudo privileges — launch via start_linux.sh or `sudo python3 crossos_app.py`.")
+    if OS_KEY == "macos" and os.geteuid() == 0:
+        warnings.append("Running as root on macOS — Homebrew refuses root; commands will automatically drop to your admin user where needed.")
+    if not pkg_mgr["available"]:
+        warnings.append(f"Package manager ({pkg_mgr['name']}) not detected yet.")
+
+    return {
+        "os": OS_KEY,
+        "os_pretty": os_pretty,
+        "os_version": os_version,
+        "arch": arch,
+        "desktop": detect_linux_de(),
+        "gpu": gpu_name,
+        "has_nvidia": has_nvidia,
+        "free_gb": free_gb,
+        "total_gb": total_gb,
+        "is_admin": is_admin(),
+        "is_root": (os.geteuid() == 0) if OS_KEY != "windows" else False,
+        "current_user": os.environ.get("SUDO_USER") or os.environ.get("USER") or os.environ.get("USERNAME") or "admin",
+        "pkg_mgr": pkg_mgr,
+        "repo_root": str(REPO_ROOT),
+        "app_version": APP_VERSION,
+        "warnings": warnings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Linux Snap Inspection
+# ---------------------------------------------------------------------------
+
+def dir_size_bytes(path: Path) -> int:
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(path, followlinks=False):
+            for fname in files:
+                fp = os.path.join(root, fname)
+                try:
+                    if not os.path.islink(fp):
+                        total += os.path.getsize(fp)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def format_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    for unit in ("KB", "MB", "GB", "TB"):
+        n /= 1024.0
+        if n < 1024.0:
+            return f"{n:.1f} {unit}"
+    return f"{n:.1f} PB"
+
+
+def inspect_snaps() -> dict:
+    if OS_KEY != "linux":
+        return {"supported": False, "snap_present": False, "snaps": [], "user_data": [], "has_firefox_snap": False, "nosnap_pinned": False}
+
+    snap_bin = shutil.which("snap")
+    snaps = []
+    if snap_bin:
+        rc, out, _ = run_quick(["snap", "list"], timeout=10)
+        if rc == 0 and out:
+            lines = out.splitlines()
+            for line in lines[1:]:
+                parts = line.split()
+                if len(parts) >= 4:
+                    snaps.append({
+                        "name": parts[0],
+                        "version": parts[1],
+                        "rev": parts[2],
+                        "publisher": parts[4] if len(parts) > 4 else "",
+                    })
+
+    user_data = []
+    for snap_dir_str in sorted(glob.glob("/home/*/snap") + ["/root/snap", "/var/snap"]):
+        p = Path(snap_dir_str)
+        if p.exists() and p.is_dir():
+            entries = [e.name for e in p.iterdir()] if p.is_dir() else []
+            if entries:
+                sz = dir_size_bytes(p)
+                user_data.append({
+                    "path": str(p),
+                    "items": entries[:12],
+                    "item_count": len(entries),
+                    "size_bytes": sz,
+                    "size_human": format_bytes(sz),
+                })
+
+    has_snapd = bool(snap_bin) or Path("/usr/bin/snap").exists() or Path("/var/lib/snapd").exists()
+    nosnap_pinned = Path("/etc/apt/preferences.d/nosnap.pref").exists()
+    has_firefox_snap = any(s["name"] == "firefox" for s in snaps)
+
+    return {
+        "supported": True,
+        "snap_present": has_snapd or bool(snaps) or bool(user_data),
+        "snaps": snaps,
+        "user_data": user_data,
+        "has_firefox_snap": has_firefox_snap,
+        "nosnap_pinned": nosnap_pinned,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Fast Installed-Software Scanner (Single Batch Query per OS)
+# ---------------------------------------------------------------------------
+
+class InstalledScanner:
+    def __init__(self) -> None:
+        self.os = OS_KEY
+        self.winget_text = ""
+        self.dpkg_installed: set[str] = set()
+        self.brew_formulae: set[str] = set()
+        self.brew_casks: set[str] = set()
+        self.refresh()
+
+    def refresh(self) -> None:
+        if self.os == "windows":
+            wg = get_winget_exe()
+            rc, out, _ = run_quick([wg, "list", "--disable-interactivity"], timeout=25)
+            self.winget_text = out.lower() if rc == 0 else ""
+        elif self.os == "linux":
+            rc, out, _ = run_quick(["dpkg-query", "-W", "-f=${Package}\t${Status}\n"], timeout=10)
+            self.dpkg_installed = set()
+            if rc == 0:
+                for line in out.splitlines():
+                    if "\tinstall ok installed" in line:
+                        self.dpkg_installed.add(line.split("\t", 1)[0].strip().lower())
+        elif self.os == "macos":
+            brew = get_brew_exe()
+            brew_user = get_brew_user()
+            prefix = ["sudo", "-u", brew_user] if brew_user else []
+            rc1, out1, _ = run_quick(prefix + [brew, "list", "--formula"], timeout=15)
+            rc2, out2, _ = run_quick(prefix + [brew, "list", "--cask"], timeout=15)
+            self.brew_formulae = set(out1.split()) if rc1 == 0 else set()
+            self.brew_casks = set(out2.split()) if rc2 == 0 else set()
+
+    def has_cmd(self, name: str) -> bool:
+        return shutil.which(name) is not None
+
+    def has_winget_id(self, pkg_id: str) -> bool:
+        return pkg_id.lower() in self.winget_text
+
+    def has_dpkg(self, pkg: str) -> bool:
+        return pkg.lower() in self.dpkg_installed
+
+    def has_brew_formula(self, name: str) -> bool:
+        return name in self.brew_formulae
+
+    def has_brew_cask(self, name: str) -> bool:
+        return name in self.brew_casks
+
+    def has_path(self, *paths: str) -> bool:
+        return any(os.path.exists(os.path.expandvars(p)) for p in paths)
+
+    def check_windows_reg_dword(self, reg_path: str, value_name: str, expected: int) -> bool:
+        if self.os != "windows":
+            return False
+        rc, out, _ = run_quick(["reg", "query", reg_path, "/v", value_name], timeout=5)
+        if rc != 0:
+            return False
+        return (f"0x{expected:x}" in out.lower()) or bool(re.search(rf"\b{expected}\b", out))
+
+
+# ---------------------------------------------------------------------------
+# Catalog Definition (Grouped: System Settings, Base Dev, IDE, Day-to-Day)
+# ---------------------------------------------------------------------------
+
+def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
+    items: list[dict] = []
+
+    def add(
+        item_id: str,
+        name: str,
+        category: str,
+        description: str,
+        installed: bool,
+        recommended: bool,
+        presets: list[str],
+        est_mb: int,
+        command_preview: str,
+        exec_spec: dict,
+        status_detail: str = "",
+        reboot_hint: bool = False,
+    ) -> None:
+        items.append({
+            "id": item_id,
+            "name": name,
+            "category": category,
+            "description": description,
+            "installed": bool(installed),
+            "recommended": bool(recommended),
+            "presets": presets,
+            "est_mb": est_mb,
+            "command_preview": command_preview,
+            "status_detail": status_detail or ("Installed" if installed else "Not installed"),
+            "reboot_hint": reboot_hint,
+            "_exec": exec_spec,
+        })
+
+    # =======================================================================
+    # WINDOWS CATALOG
+    # =======================================================================
+    if OS_KEY == "windows":
+        wg = get_winget_exe()
+        wg_flags = "-e --silent --accept-package-agreements --accept-source-agreements --scope machine --source winget"
+
+        def wg_cmd(pkg_id: str, scope_machine: bool = True, extra: str = "") -> str:
+            flags = wg_flags if scope_machine else "-e --silent --accept-package-agreements --accept-source-agreements --source winget"
+            return f'"{wg}" install --id={pkg_id} {flags} {extra}'.strip()
+
+        def wg_exec(pkg_id: str, scope_machine: bool = True) -> dict:
+            return {"type": "winget", "id": pkg_id, "scope_machine": scope_machine}
+
+        # --- System Settings ---
+        dev_mode = scanner.check_windows_reg_dword(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\Appx", "AllowDevelopmentWithoutDevLicense", 1
+        ) and scanner.check_windows_reg_dword(
+            r"HKLM\SYSTEM\CurrentControlSet\Control\FileSystem", "LongPathsEnabled", 1
+        )
+        add(
+            "win_sys_dev_settings",
+            "Windows Developer Mode, Long Paths & 8h Sleep",
+            "system_settings",
+            "Enables Developer Mode (symlinks for Python venvs), 260+ char long paths, 'Run as other user', file extensions, and 8h AC sleep timeout.",
+            installed=dev_mode,
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=0,
+            command_preview="reg add (Developer Mode, LongPaths, RunAsUser) + powercfg /change standby-timeout-ac 480",
+            exec_spec={"type": "win_system_settings"},
+            reboot_hint=True,
+        )
+
+        cloud_debloat = scanner.check_windows_reg_dword(
+            r"HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent", "DisableWindowsConsumerFeatures", 1
+        )
+        add(
+            "win_sys_debloat",
+            "Debloat Provisioned Windows Apps & Default Profile",
+            "system_settings",
+            "Removes pre-provisioned consumer bloatware system-wide and configures Default User defaults so all newly created accounts start clean.",
+            installed=cloud_debloat,
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=0,
+            command_preview="Remove-AppxProvisionedPackage + DisableWindowsConsumerFeatures + Default NTUSER.DAT + winuser_account_debloat.bat",
+            exec_spec={"type": "win_system_debloat"},
+        )
+
+        # --- Base Developer ---
+        msvc_ok = scanner.has_path(
+            r"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat",
+            r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat",
+        ) or scanner.has_winget_id("Microsoft.VisualStudio.2022.BuildTools")
+        add(
+            "win_msvc",
+            "MSVC C++ Build Tools 2022 & Windows 11 SDK",
+            "base_dev",
+            "C/C++ compiler, CMake integration, and Windows 11 SDK required for building native Python AI wheels.",
+            installed=msvc_ok,
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=3200,
+            command_preview='winget install Microsoft.VisualStudio.2022.BuildTools (VC Tools + Win11 SDK + CMake)',
+            exec_spec={"type": "cmd", "command": f'"{wg}" install --id=Microsoft.VisualStudio.2022.BuildTools --force --override "--wait --passive --add Microsoft.VisualStudio.Component.VC.Tools.x86.x64 --add Microsoft.VisualStudio.Component.Windows11SDK.26100 --add Microsoft.VisualStudio.Component.VC.CMake.Project" -e --silent --accept-package-agreements --accept-source-agreements --source winget'},
+            reboot_hint=True,
+        )
+
+        cuda_ok = scanner.has_cmd("nvcc") or scanner.has_winget_id("Nvidia.CUDA")
+        add(
+            "win_cuda",
+            "NVIDIA GPU Driver & CUDA Toolkit",
+            "base_dev",
+            "GPU compute toolkit for PyTorch, LLMs, TTS, and AI model acceleration on NVIDIA GPUs.",
+            installed=cuda_ok,
+            recommended=sys_info["has_nvidia"],
+            presets=["ai_dev"] if sys_info["has_nvidia"] else [],
+            est_mb=3500,
+            command_preview=wg_cmd("Nvidia.CUDA", scope_machine=False),
+            exec_spec=wg_exec("Nvidia.CUDA", scope_machine=False),
+            status_detail="Installed" if cuda_ok else ("NVIDIA GPU detected" if sys_info["has_nvidia"] else "No NVIDIA GPU detected"),
+            reboot_hint=True,
+        )
+
+        py_versions = ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        py_found = [v for v in py_versions if scanner.has_winget_id(f"Python.Python.{v}") or scanner.has_path(rf"C:\Program Files\Python{v.replace('.', '')}\python.exe")]
+        add(
+            "win_python",
+            "Python 3.8 – 3.14 + python3 Shortcut",
+            "base_dev",
+            "Installs Python 3.8 through 3.14 machine-wide plus C:\\Windows\\python3.exe symlink for cross-OS script compatibility.",
+            installed=len(py_found) >= 5 and scanner.has_path(r"C:\Windows\python3.exe"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=220,
+            command_preview="winget install Python.Python.3.8 .. 3.14 (--scope machine) + mklink C:\\Windows\\python3.exe",
+            exec_spec={"type": "win_python_all"},
+            status_detail=f"Found {len(py_found)}/{len(py_versions)} versions ({', '.join(py_found)})" if py_found else "Not installed",
+        )
+
+        add(
+            "win_git",
+            "Git + Git LFS + Git Xet (System-Wide)",
+            "base_dev",
+            "Git configured with LF line endings, long paths, system Git LFS, bash/sh shims, and Hugging Face Git Xet.",
+            installed=scanner.has_cmd("git") and scanner.has_cmd("git-lfs"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=100,
+            command_preview=str(REPO_ROOT / "win" / "installers" / "installer_win_git.bat"),
+            exec_spec={"type": "script", "path": str(REPO_ROOT / "win" / "installers" / "installer_win_git.bat")},
+        )
+
+        add(
+            "win_wget",
+            "Wget",
+            "base_dev",
+            "Command-line file downloader (machine-wide with Users read/exec permission fix).",
+            installed=scanner.has_cmd("wget") or scanner.has_winget_id("JernejSimoncic.Wget"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=10,
+            command_preview=wg_cmd("JernejSimoncic.Wget"),
+            exec_spec=wg_exec("JernejSimoncic.Wget"),
+        )
+
+        add(
+            "win_gh",
+            "GitHub CLI (gh)",
+            "base_dev",
+            "Official command-line interface for GitHub repositories, PRs, and authentication.",
+            installed=scanner.has_cmd("gh") or scanner.has_winget_id("GitHub.cli"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=20,
+            command_preview=wg_cmd("GitHub.cli"),
+            exec_spec=wg_exec("GitHub.cli"),
+        )
+
+        add(
+            "win_ffmpeg",
+            "FFmpeg (Shared Build + DLL Symlinks)",
+            "base_dev",
+            "Shared FFmpeg build with global DLL symlinks in WinGet\\Links (also used by Audacity and AI audio/video libraries).",
+            installed=scanner.has_cmd("ffmpeg") or scanner.has_winget_id("Gyan.FFmpeg.Shared"),
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=170,
+            command_preview=str(REPO_ROOT / "win" / "installers" / "installer_win_ffmpeg.bat"),
+            exec_spec={"type": "script", "path": str(REPO_ROOT / "win" / "installers" / "installer_win_ffmpeg.bat")},
+        )
+
+        add(
+            "win_ag",
+            "The Silver Searcher (ag)",
+            "base_dev",
+            "Ultra-fast terminal code search tool.",
+            installed=scanner.has_cmd("ag") or scanner.has_winget_id("JFLarvoire.Ag"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=5,
+            command_preview=wg_cmd("JFLarvoire.Ag"),
+            exec_spec=wg_exec("JFLarvoire.Ag"),
+        )
+
+        add(
+            "win_espeak",
+            "eSpeak-NG",
+            "base_dev",
+            "Phonemizer / speech synthesizer used by TTS and AI audio frameworks.",
+            installed=scanner.has_cmd("espeak-ng") or scanner.has_winget_id("eSpeak-NG.eSpeak-NG"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=15,
+            command_preview=wg_cmd("eSpeak-NG.eSpeak-NG", scope_machine=False),
+            exec_spec=wg_exec("eSpeak-NG.eSpeak-NG", scope_machine=False),
+        )
+
+        # --- IDEs ---
+        add(
+            "win_vscode",
+            "Visual Studio Code",
+            "ide",
+            "Industry-standard cross-platform code editor (installed machine-wide for all users).",
+            installed=scanner.has_cmd("code") or scanner.has_winget_id("Microsoft.VisualStudioCode") or scanner.has_path(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=120,
+            command_preview=wg_cmd("Microsoft.VisualStudioCode"),
+            exec_spec=wg_exec("Microsoft.VisualStudioCode"),
+        )
+
+        add(
+            "win_vscodium",
+            "VSCodium",
+            "ide",
+            "Telemetry-free open-source build of VS Code (installed machine-wide).",
+            installed=scanner.has_cmd("codium") or scanner.has_winget_id("VSCodium.VSCodium") or scanner.has_path(r"C:\Program Files\VSCodium\VSCodium.exe"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=110,
+            command_preview=wg_cmd("VSCodium.VSCodium"),
+            exec_spec=wg_exec("VSCodium.VSCodium"),
+        )
+
+        # --- Day-to-Day Common Apps ---
+        win_common = [
+            ("win_audacity", "Audacity (with FFmpeg Enabled)", "Audio editor with shared FFmpeg DLLs automatically linked at C:\\Program Files\\FFmpeg for Audacity.",
+             scanner.has_winget_id("Audacity.Audacity") or scanner.has_path(r"C:\Program Files\Audacity\Audacity.exe"),
+             190, str(REPO_ROOT / "win" / "installers" / "installer_win_audacity.bat"),
+             {"type": "script", "path": str(REPO_ROOT / "win" / "installers" / "installer_win_audacity.bat")}),
+            ("win_firefox", "Mozilla Firefox", "Privacy-focused cross-platform web browser.",
+             scanner.has_winget_id("Mozilla.Firefox") or scanner.has_path(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+             80, wg_cmd("Mozilla.Firefox"), wg_exec("Mozilla.Firefox")),
+            ("win_gimp", "GIMP 3", "Open-source raster image editor.",
+             scanner.has_winget_id("GIMP.GIMP.3") or scanner.has_path(r"C:\Program Files\GIMP 3\bin\gimp-3.exe"),
+             350, wg_cmd("GIMP.GIMP.3"), wg_exec("GIMP.GIMP.3")),
+            ("win_krita", "Krita", "Professional open-source digital painting & illustration studio.",
+             scanner.has_winget_id("KDE.Krita") or scanner.has_path(r"C:\Program Files\Krita (x64)\bin\krita.exe"),
+             220, wg_cmd("KDE.Krita"), wg_exec("KDE.Krita")),
+            ("win_libreoffice", "LibreOffice", "Free, open-source office suite (Writer, Calc, Impress).",
+             scanner.has_winget_id("TheDocumentFoundation.LibreOffice") or scanner.has_path(r"C:\Program Files\LibreOffice\program\soffice.exe"),
+             450, wg_cmd("TheDocumentFoundation.LibreOffice"), wg_exec("TheDocumentFoundation.LibreOffice")),
+            ("win_mpv", "mpv Media Player", "Lightweight media player with frame-by-frame stepping.",
+             scanner.has_winget_id("shinchiro.mpv") or scanner.has_cmd("mpv"),
+             60, wg_cmd("shinchiro.mpv"), wg_exec("shinchiro.mpv")),
+            ("win_obs", "OBS Studio", "Open-source screen recorder and live streaming studio.",
+             scanner.has_winget_id("OBSProject.OBSStudio") or scanner.has_path(r"C:\Program Files\obs-studio\bin\64bit\obs64.exe"),
+             160, wg_cmd("OBSProject.OBSStudio"), wg_exec("OBSProject.OBSStudio")),
+            ("win_pinta", "Pinta", "Fast, lightweight cross-platform image editor (Paint.NET alternative).",
+             scanner.has_winget_id("Pinta.Pinta") or scanner.has_path(r"C:\Program Files\Pinta\bin\pinta.exe"),
+             60, wg_cmd("Pinta.Pinta"), wg_exec("Pinta.Pinta")),
+            ("win_signal", "Signal Messenger (All Users)", "End-to-end encrypted messaging app installed into C:\\Program Files\\Signal with All Users shortcut.",
+             scanner.has_path(r"C:\Program Files\Signal\Signal.exe") or scanner.has_winget_id("OpenWhisperSystems.Signal"),
+             150, str(REPO_ROOT / "win" / "installers" / "installer_win_signal.bat"),
+             {"type": "script", "path": str(REPO_ROOT / "win" / "installers" / "installer_win_signal.bat")}),
+            ("win_teamviewer", "TeamViewer", "Cross-platform remote desktop access.",
+             scanner.has_winget_id("TeamViewer.TeamViewer") or scanner.has_path(r"C:\Program Files\TeamViewer\TeamViewer.exe"),
+             90, wg_cmd("TeamViewer.TeamViewer"), wg_exec("TeamViewer.TeamViewer")),
+            ("win_veracrypt", "VeraCrypt", "Open-source disk and container encryption.",
+             scanner.has_winget_id("IDRIX.VeraCrypt") or scanner.has_path(r"C:\Program Files\VeraCrypt\VeraCrypt.exe"),
+             40, wg_cmd("IDRIX.VeraCrypt"), wg_exec("IDRIX.VeraCrypt")),
+            ("win_vlc", "VLC Media Player", "Universal cross-platform media player.",
+             scanner.has_winget_id("VideoLAN.VLC") or scanner.has_path(r"C:\Program Files\VideoLAN\VLC\vlc.exe"),
+             60, wg_cmd("VideoLAN.VLC"), wg_exec("VideoLAN.VLC")),
+            ("win_kate", "Kate Text Editor", "Fast, powerful multi-document text editor by KDE.",
+             scanner.has_winget_id("KDE.Kate") or scanner.has_path(r"C:\Program Files\Kate\bin\kate.exe"),
+             80, wg_cmd("KDE.Kate"), wg_exec("KDE.Kate")),
+        ]
+        for cid, cname, cdesc, cinst, cmb, cprev, cexec in win_common:
+            add(cid, cname, "day_to_day", cdesc, cinst, True, ["ai_dev", "desktop"], cmb, cprev, cexec)
+
+    # =======================================================================
+    # LINUX CATALOG
+    # =======================================================================
+    elif OS_KEY == "linux":
+        lin = REPO_ROOT / "lin"
+
+        # --- System Settings ---
+        add(
+            "lin_sleeptime",
+            "Extended Sleep Settings (8h AC)",
+            "system_settings",
+            "Configures 8-hour sleep timeout so long builds and AI jobs do not suspend overnight.",
+            installed=False,
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=0,
+            command_preview=str(lin / "installers" / "linux_setup_sleeptime.sh"),
+            exec_spec={"type": "script", "path": str(lin / "installers" / "linux_setup_sleeptime.sh")},
+            status_detail="Configurable setting",
+        )
+
+        switcher_ok = Path("/etc/dconf/db/local.d/00-windows-alt-tab").exists() or Path("/etc/xdg/kwinrc").exists()
+        add(
+            "lin_win_switcher",
+            "Windows-Style Alt+Tab Task Switcher (All Users)",
+            "system_settings",
+            "Enables Windows-style window switching by default for all existing and future users (GNOME dconf + KDE Plasma thumbnail grid).",
+            installed=switcher_ok,
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=0,
+            command_preview=str(lin / "settings" / "admin_set_windows_taskswitcher.sh"),
+            exec_spec={"type": "script", "path": str(lin / "settings" / "admin_set_windows_taskswitcher.sh")},
+        )
+
+        add(
+            "lin_docker",
+            "Docker Engine (Optional)",
+            "system_settings",
+            "Installs Docker CE from the official Docker apt repository (snap-free).",
+            installed=scanner.has_cmd("docker"),
+            recommended=False,
+            presets=[],
+            est_mb=400,
+            command_preview=str(lin / "installers" / "install_docker.sh"),
+            exec_spec={"type": "script", "path": str(lin / "installers" / "install_docker.sh")},
+        )
+
+        add(
+            "lin_docker_cuda",
+            "NVIDIA Container Toolkit for Docker (Optional)",
+            "system_settings",
+            "Enables GPU passthrough inside Docker containers on NVIDIA systems.",
+            installed=scanner.has_dpkg("nvidia-container-toolkit"),
+            recommended=False,
+            presets=[],
+            est_mb=80,
+            command_preview=str(lin / "installers" / "install_docker_cuda_toolkit.sh"),
+            exec_spec={"type": "script", "path": str(lin / "installers" / "install_docker_cuda_toolkit.sh")},
+        )
+
+        add(
+            "lin_nodejs",
+            "Node.js 24 LTS (Optional)",
+            "system_settings",
+            "Installs Node.js 24 LTS via NodeSource apt repository.",
+            installed=scanner.has_cmd("node"),
+            recommended=False,
+            presets=[],
+            est_mb=120,
+            command_preview=str(lin / "installers" / "install_nodejs.sh"),
+            exec_spec={"type": "script", "path": str(lin / "installers" / "install_nodejs.sh")},
+        )
+
+        add(
+            "lin_m705",
+            "Logitech M705 Volume Buttons (X11 Optional)",
+            "system_settings",
+            "Maps Logitech M705 side mouse buttons 8/9 to Volume Down/Up on X11 sessions.",
+            installed=Path("/usr/share/X11/xorg.conf.d/90-logitech-m705-volume.conf").exists(),
+            recommended=False,
+            presets=[],
+            est_mb=0,
+            command_preview=str(lin / "settings" / "admin_mouse_volbuttons.sh"),
+            exec_spec={"type": "script", "path": str(lin / "settings" / "admin_mouse_volbuttons.sh")},
+        )
+
+        # --- Base Developer ---
+        add(
+            "lin_compilers",
+            "C/C++ Compilers, CMake & Dev Headers",
+            "base_dev",
+            "build-essential, cmake, gcc, dkms, kernel headers, libssl-dev, libffi-dev, software-properties-common, unzip.",
+            installed=scanner.has_cmd("gcc") and scanner.has_cmd("g++") and scanner.has_cmd("cmake"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=450,
+            command_preview="apt install -y build-essential cmake gcc make perl dkms linux-headers-$(uname -r) apt-transport-https libssl-dev libffi-dev software-properties-common unzip",
+            exec_spec={"type": "bash", "command": "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y build-essential cmake gcc make perl dkms linux-headers-$(uname -r) apt-transport-https libssl-dev libffi-dev software-properties-common unzip"},
+        )
+
+        add(
+            "lin_gpu_cuda",
+            "NVIDIA Drivers & CUDA Toolkit",
+            "base_dev",
+            "Autoinstalls proprietary NVIDIA drivers, enables GPU persistence, and installs CUDA Toolkit.",
+            installed=scanner.has_cmd("nvidia-smi") and scanner.has_cmd("nvcc"),
+            recommended=sys_info["has_nvidia"],
+            presets=["ai_dev"] if sys_info["has_nvidia"] else [],
+            est_mb=3500,
+            command_preview=f"ubuntu-drivers autoinstall && {lin / 'installers' / 'install_cuda.sh'}",
+            exec_spec={"type": "bash", "command": f'export DEBIAN_FRONTEND=noninteractive; apt-get install -y software-properties-gtk || true; ubuntu-drivers autoinstall || true; nvidia-smi -pm 1 || true; "{lin / "installers" / "install_cuda.sh"}"'},
+            status_detail="Installed" if (scanner.has_cmd("nvidia-smi") and scanner.has_cmd("nvcc")) else ("NVIDIA GPU detected" if sys_info["has_nvidia"] else "No NVIDIA GPU detected"),
+            reboot_hint=True,
+        )
+
+        py_vers = ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        py_found = [v for v in py_vers if scanner.has_cmd(f"python{v}")]
+        add(
+            "lin_python",
+            "Python 3.8 – 3.14 (Deadsnakes PPA) + pip",
+            "base_dev",
+            "Installs multiple Python versions with venv/dev headers and python-is-python3.",
+            installed=len(py_found) >= 3 and scanner.has_cmd("python3"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=350,
+            command_preview="add-apt-repository ppa:deadsnakes/ppa + apt install python3.8..3.14 + python3-pip python-is-python3",
+            exec_spec={"type": "bash", "command": "export DEBIAN_FRONTEND=noninteractive; add-apt-repository -y ppa:deadsnakes/ppa || true; apt-get update; for v in 3.8 3.9 3.10 3.11 3.12 3.13 3.14; do apt-get install -y python${v} python${v}-venv python${v}-dev 2>/dev/null || true; done; apt-get install -y python3-pip python-is-python3"},
+            status_detail=f"Found: {', '.join(py_found)}" if py_found else "Not installed",
+        )
+
+        add(
+            "lin_git_stack",
+            "Git + Git LFS + Git Xet + GitHub CLI",
+            "base_dev",
+            "Git (system LF line endings), Git LFS, Hugging Face Git Xet (snap-free binary), gh, wget, curl.",
+            installed=scanner.has_cmd("git") and scanner.has_cmd("git-lfs") and scanner.has_cmd("gh") and scanner.has_cmd("git-xet"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=120,
+            command_preview="apt install git git-lfs gh wget curl + git config --system core.autocrlf input + git-xet install",
+            exec_spec={"type": "bash", "command": "export DEBIAN_FRONTEND=noninteractive; apt-get install -y git git-lfs gh wget curl; git config --system core.autocrlf input; git lfs install --system; curl --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/huggingface/xet-core/refs/heads/main/git_xet/install.sh | sh"},
+        )
+
+        add(
+            "lin_dev_utils",
+            "FFmpeg, eSpeak-NG, Silver Searcher (ag), GParted & KRename",
+            "base_dev",
+            "Essential CLI & utility tools for AI audio/video, fast code search, disk partitioning, and batch renaming.",
+            installed=scanner.has_cmd("ffmpeg") and scanner.has_cmd("espeak-ng") and scanner.has_cmd("ag"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=150,
+            command_preview="apt install -y ffmpeg espeak-ng silversearcher-ag gparted krename",
+            exec_spec={"type": "bash", "command": "export DEBIAN_FRONTEND=noninteractive; apt-get install -y ffmpeg espeak-ng silversearcher-ag gparted krename"},
+        )
+
+        # --- IDEs ---
+        add(
+            "lin_vscode",
+            "Visual Studio Code (.deb)",
+            "ide",
+            "Native .deb from Microsoft's official apt repository (snap-free).",
+            installed=scanner.has_dpkg("code") or scanner.has_cmd("code"),
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=130,
+            command_preview=str(lin / "installers" / "install_app_vscode.sh"),
+            exec_spec={"type": "script", "path": str(lin / "installers" / "install_app_vscode.sh")},
+        )
+
+        add(
+            "lin_vscodium",
+            "VSCodium (.deb)",
+            "ide",
+            "Telemetry-free open-source VS Code build via official .deb repository.",
+            installed=scanner.has_dpkg("codium") or scanner.has_cmd("codium"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=120,
+            command_preview="Add paulcarroty vscodium apt repo + apt install -y codium",
+            exec_spec={"type": "bash", "command": "export DEBIAN_FRONTEND=noninteractive; wget -qO - https://gitlab.com/paulcarroty/vscodium-deb-rpm-repo/raw/master/pub.gpg | gpg --dearmor | tee /usr/share/keyrings/vscodium-archive-keyring.gpg > /dev/null; rm -f /etc/apt/sources.list.d/archive_uri-https_paulcarroty_gitlab_io_vscodium-deb-rpm-repo_debs-noble.list; echo 'deb [arch=amd64,arm64 signed-by=/usr/share/keyrings/vscodium-archive-keyring.gpg] https://paulcarroty.gitlab.io/vscodium-deb-rpm-repo/debs vscodium main' > /etc/apt/sources.list.d/vscodium.list; apt-get update && apt-get install -y codium"},
+        )
+
+        # --- Day-to-Day Common Apps (snap-free) ---
+        lin_common = [
+            ("lin_audacity", "Audacity (with FFmpeg Enabled)", "Audio editor + pavucontrol + FFmpeg shared libraries.", scanner.has_dpkg("audacity") and scanner.has_dpkg("ffmpeg"), True, ["ai_dev", "desktop"], 120, "install_app_audacity.sh"),
+            ("lin_firefox", "Mozilla Firefox (.deb, Snap-Free)", "Official Mozilla apt repository pinned at priority 1000 so Ubuntu never pulls the snap.", scanner.has_dpkg("firefox") and Path("/etc/apt/preferences.d/mozilla").exists(), True, ["ai_dev", "desktop"], 100, "install_app_firefox.sh"),
+            ("lin_gimp", "GIMP 3", "Open-source raster image editor.", scanner.has_dpkg("gimp"), True, ["ai_dev", "desktop"], 250, "install_app_gimp.sh"),
+            ("lin_krita", "Krita", "Open-source digital painting studio.", scanner.has_dpkg("krita"), True, ["ai_dev", "desktop"], 220, "install_app_krita.sh"),
+            ("lin_libreoffice", "LibreOffice (Writer, Calc, Impress)", "Lean LibreOffice suite without extra bloat.", scanner.has_dpkg("libreoffice-writer"), True, ["ai_dev", "desktop"], 380, "install_app_libreoffice.sh"),
+            ("lin_mpv", "mpv Media Player", "Lightweight video player with frame-by-frame stepping.", scanner.has_dpkg("mpv"), True, ["ai_dev", "desktop"], 40, "install_app_mpv.sh"),
+            ("lin_obs", "OBS Studio", "Screen recording & streaming studio (with Wayland portal & slurp).", scanner.has_dpkg("obs-studio"), True, ["ai_dev", "desktop"], 150, "install_app_obs.sh"),
+            ("lin_pinta", "Pinta", "Lightweight image editor.", scanner.has_dpkg("pinta"), True, ["ai_dev", "desktop"], 50, "install_app_pinta.sh"),
+            ("lin_signal", "Signal Messenger", "Official Signal apt repository.", scanner.has_dpkg("signal-desktop"), True, ["ai_dev", "desktop"], 140, "install_app_signalmessenger.sh"),
+            ("lin_teamviewer", "TeamViewer", "Official TeamViewer .deb package.", scanner.has_dpkg("teamviewer"), True, ["ai_dev", "desktop"], 90, "install_app_teamviewer.sh"),
+            ("lin_veracrypt", "VeraCrypt", "Open-source disk & container encryption.", scanner.has_dpkg("veracrypt"), True, ["ai_dev", "desktop"], 35, "install_app_veracrypt.sh"),
+            ("lin_vlc", "VLC Media Player", "Universal media player.", scanner.has_dpkg("vlc"), True, ["ai_dev", "desktop"], 80, "install_app_vlc.sh"),
+            ("lin_kate", "Kate Text Editor", "Fast, powerful multi-document editor by KDE.", scanner.has_dpkg("kate"), True, ["ai_dev", "desktop"], 60, "install_app_kate.sh"),
+            # Extra optional Linux apps already in lin/installers/
+            ("lin_blender", "Blender (Optional)", "3D creation suite.", scanner.has_dpkg("blender"), False, [], 350, "install_app_blender.sh"),
+            ("lin_brave", "Brave Browser (Optional)", "Privacy-oriented Chromium browser.", scanner.has_dpkg("brave-browser"), False, [], 120, "install_app_brave.sh"),
+            ("lin_okular", "Okular PDF Viewer (Optional)", "Universal document & PDF viewer.", scanner.has_dpkg("okular"), False, [], 70, "install_app_okular.sh"),
+            ("lin_filelight", "Filelight Disk Visualizer (Optional)", "Interactive disk usage visualizer.", scanner.has_dpkg("filelight"), False, [], 25, "install_appfilelight.sh"),
+        ]
+        for cid, cname, cdesc, cinst, crec, cpre, cmb, script_name in lin_common:
+            sp = str(lin / "installers" / script_name)
+            add(cid, cname, "day_to_day", cdesc, cinst, crec, cpre, cmb, sp, {"type": "script", "path": sp})
+
+    # =======================================================================
+    # MACOS CATALOG
+    # =======================================================================
+    else:
+        mac = REPO_ROOT / "mac"
+        brew = get_brew_exe()
+
+        def brew_formula_exec(formulae: list[str]) -> dict:
+            return {"type": "brew_formula", "packages": formulae}
+
+        def brew_cask_exec(token: str, app_path: str = "") -> dict:
+            return {"type": "brew_cask", "token": token, "app_path": app_path}
+
+        # --- System Settings ---
+        add(
+            "mac_sleep",
+            "Extended Sleep Settings (8h AC / 30m Display)",
+            "system_settings",
+            "Sets pmset sleep to 8 hours on power adapter so long compilations/AI jobs run uninterrupted.",
+            installed=False,
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=0,
+            command_preview="sudo pmset -c sleep 480 && sudo pmset -c displaysleep 30",
+            exec_spec={"type": "bash", "command": "sudo pmset -c sleep 480 && sudo pmset -c displaysleep 30"},
+            status_detail="Configurable setting",
+        )
+
+        rc_sc, out_sc, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection"])
+        add(
+            "mac_scroll",
+            "Windows-Style Mouse Scroll Direction (All Users)",
+            "system_settings",
+            "Disables macOS 'Natural' scrolling globally for all existing and future users.",
+            installed=(rc_sc == 0 and out_sc.strip() == "0"),
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=0,
+            command_preview=str(mac / "settings" / "admin_mouse_scroll_windows.sh"),
+            exec_spec={"type": "script", "path": str(mac / "settings" / "admin_mouse_scroll_windows.sh")},
+        )
+
+        rc_mb, out_mb, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar"])
+        add(
+            "mac_menubar",
+            "Auto-Hide Top Menu Bar (All Users)",
+            "system_settings",
+            "Sets the macOS top menu bar to auto-hide (Desktop & Full Screen) globally for all users.",
+            installed=(rc_mb == 0 and out_mb.strip() == "1"),
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=0,
+            command_preview=str(mac / "settings" / "admin_autohide_menubar.sh"),
+            exec_spec={"type": "script", "path": str(mac / "settings" / "admin_autohide_menubar.sh")},
+        )
+
+        add(
+            "mac_alttab",
+            "AltTab Windows-Style Window Switcher (All Users)",
+            "system_settings",
+            "Silently installs AltTab into /Applications for Windows-like Alt+Tab window switching.",
+            installed=scanner.has_brew_cask("alt-tab") or scanner.has_path("/Applications/AltTab.app"),
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=30,
+            command_preview=str(mac / "installers" / "install_app_alttab.sh"),
+            exec_spec={"type": "script", "path": str(mac / "installers" / "install_app_alttab.sh")},
+        )
+
+        # --- Base Developer ---
+        add(
+            "mac_cmake",
+            "CMake & Build Tools",
+            "base_dev",
+            "Installs cmake via Homebrew (clang/Xcode CLI tools are already installed by Homebrew bootstrap).",
+            installed=scanner.has_cmd("cmake") or scanner.has_brew_formula("cmake"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=60,
+            command_preview=f"{brew} install --formula cmake",
+            exec_spec=brew_formula_exec(["cmake"]),
+        )
+
+        py_vers = ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        py_found = [v for v in py_vers if scanner.has_brew_formula(f"python@{v}") or scanner.has_cmd(f"python{v}")]
+        add(
+            "mac_python",
+            "Python 3.10 – 3.14 + python Shortcut",
+            "base_dev",
+            "Installs Python 3.10 through 3.14 + python3 via Homebrew and creates the global `python` symlink.",
+            installed=len(py_found) >= 4 and scanner.has_cmd("python"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=450,
+            command_preview="brew install python@3.10 .. python@3.14 python3 + ln -s python3 python",
+            exec_spec={"type": "mac_python_all"},
+            status_detail=f"Found: {', '.join(py_found)}" if py_found else "Not installed",
+        )
+
+        add(
+            "mac_git_stack",
+            "Git Config (LF) + Git LFS + Git Xet + GitHub CLI",
+            "base_dev",
+            "Configures system LF line endings, installs git-lfs, git-xet, gh, wget, and brewed curl.",
+            installed=scanner.has_cmd("git-lfs") and scanner.has_cmd("gh") and scanner.has_cmd("wget") and scanner.has_cmd("git-xet"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=120,
+            command_preview="brew install wget curl git-xet git-lfs gh + system git autocrlf/lfs",
+            exec_spec={"type": "mac_git_stack"},
+        )
+
+        add(
+            "mac_ffmpeg_tools",
+            "FFmpeg, eSpeak-NG & Silver Searcher (ag)",
+            "base_dev",
+            "Audio/video libraries, TTS phonemizer, and ultra-fast code search.",
+            installed=scanner.has_cmd("ffmpeg") and scanner.has_cmd("espeak-ng") and scanner.has_cmd("ag"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=200,
+            command_preview="brew install ffmpeg espeak-ng the_silver_searcher",
+            exec_spec=brew_formula_exec(["ffmpeg", "espeak-ng", "the_silver_searcher"]),
+        )
+
+        # --- IDEs ---
+        add(
+            "mac_vscode",
+            "Visual Studio Code",
+            "ide",
+            "Installed into /Applications for all users.",
+            installed=scanner.has_brew_cask("visual-studio-code") or scanner.has_path("/Applications/Visual Studio Code.app"),
+            recommended=True,
+            presets=["ai_dev", "desktop"],
+            est_mb=200,
+            command_preview="brew install --cask visual-studio-code",
+            exec_spec=brew_cask_exec("visual-studio-code", "/Applications/Visual Studio Code.app"),
+        )
+
+        add(
+            "mac_vscodium",
+            "VSCodium",
+            "ide",
+            "Telemetry-free open-source build of VS Code in /Applications.",
+            installed=scanner.has_brew_cask("vscodium") or scanner.has_path("/Applications/VSCodium.app"),
+            recommended=True,
+            presets=["ai_dev"],
+            est_mb=190,
+            command_preview="brew install --cask vscodium",
+            exec_spec=brew_cask_exec("vscodium", "/Applications/VSCodium.app"),
+        )
+
+        # --- Day-to-Day Common Apps ---
+        mac_common = [
+            ("mac_audacity", "Audacity (with FFmpeg Enabled)", "Installs FFmpeg + Audacity and links FFmpeg dylibs to /Library/Application Support/audacity/libs/.",
+             (scanner.has_brew_cask("audacity") or scanner.has_path("/Applications/Audacity.app")) and scanner.has_path("/Library/Application Support/audacity/libs"),
+             220, str(mac / "installers" / "install_app_audacity.sh"), {"type": "script", "path": str(mac / "installers" / "install_app_audacity.sh")}),
+            ("mac_firefox", "Mozilla Firefox", "Privacy-focused web browser.",
+             scanner.has_brew_cask("firefox") or scanner.has_path("/Applications/Firefox.app"),
+             150, "brew install --cask firefox", brew_cask_exec("firefox", "/Applications/Firefox.app")),
+            ("mac_gimp", "GIMP", "Open-source raster image editor.",
+             scanner.has_brew_cask("gimp") or scanner.has_path("/Applications/GIMP.app"),
+             350, "brew install --cask gimp", brew_cask_exec("gimp", "/Applications/GIMP.app")),
+            ("mac_krita", "Krita", "Open-source digital painting studio.",
+             scanner.has_brew_cask("krita") or scanner.has_path("/Applications/krita.app"),
+             280, "brew install --cask krita", brew_cask_exec("krita", "/Applications/krita.app")),
+            ("mac_libreoffice", "LibreOffice", "Free open-source office suite.",
+             scanner.has_brew_cask("libreoffice") or scanner.has_path("/Applications/LibreOffice.app"),
+             600, "brew install --cask libreoffice", brew_cask_exec("libreoffice", "/Applications/LibreOffice.app")),
+            ("mac_mpv", "mpv Media Player", "CLI formula + macOS GUI app (stolendata-mpv).",
+             scanner.has_brew_cask("stolendata-mpv") or scanner.has_path("/Applications/mpv.app"),
+             120, "brew install --formula mpv && brew install --cask stolendata-mpv", {"type": "mac_mpv"}),
+            ("mac_obs", "OBS Studio", "Screen recording & streaming studio.",
+             scanner.has_brew_cask("obs") or scanner.has_path("/Applications/OBS.app"),
+             250, "brew install --cask obs", brew_cask_exec("obs", "/Applications/OBS.app")),
+            ("mac_pinta", "Pinta", "Lightweight image editor.",
+             scanner.has_brew_cask("pinta") or scanner.has_path("/Applications/Pinta.app"),
+             90, "brew install --cask pinta", brew_cask_exec("pinta", "/Applications/Pinta.app")),
+            ("mac_signal", "Signal Messenger", "End-to-end encrypted messaging.",
+             scanner.has_brew_cask("signal") or scanner.has_path("/Applications/Signal.app"),
+             180, "brew install --cask signal", brew_cask_exec("signal", "/Applications/Signal.app")),
+            ("mac_teamviewer", "TeamViewer", "Remote desktop access.",
+             scanner.has_brew_cask("teamviewer") or scanner.has_path("/Applications/TeamViewer.app"),
+             150, "brew install --cask teamviewer", brew_cask_exec("teamviewer", "/Applications/TeamViewer.app")),
+            ("mac_veracrypt", "VeraCrypt (FUSE-T, Kext-less)", "Disk & container encryption via FUSE-T (no Recovery Mode security changes required).",
+             scanner.has_brew_cask("veracrypt-fuse-t") or scanner.has_brew_cask("veracrypt") or scanner.has_path("/Applications/VeraCrypt.app"),
+             60, "brew install --cask veracrypt-fuse-t", {"type": "mac_veracrypt"}),
+            ("mac_vlc", "VLC Media Player", "Universal media player.",
+             scanner.has_brew_cask("vlc") or scanner.has_path("/Applications/VLC.app"),
+             100, "brew install --cask vlc", brew_cask_exec("vlc", "/Applications/VLC.app")),
+            ("mac_kate", "Kate Text Editor", "Multi-document text editor by KDE.",
+             scanner.has_brew_cask("kate") or scanner.has_path("/Applications/kate.app"),
+             120, "brew install --cask kate", brew_cask_exec("kate", "/Applications/kate.app")),
+        ]
+        for cid, cname, cdesc, cinst, cmb, cprev, cexec in mac_common:
+            add(cid, cname, "day_to_day", cdesc, cinst, True, ["ai_dev", "desktop"], cmb, cprev, cexec)
+
+    return items
+
+
+def get_user_tasks_catalog(sys_info: dict) -> list[dict]:
+    """Per-user selectable scripts/settings shown under each user card."""
+    tasks = [
+        {
+            "id": "user_dev_install",
+            "name": "Developer User Setup (IDE Extensions + Git Xet)",
+            "description": "Installs Python, Pylance/Pyright, Mermaid, TOML, Git-Graph, Docker, and VersionLens extensions for VS Code & VSCodium + configures git-xet.",
+            "recommended": True,
+            "kind": "dev",
+        }
+    ]
+    if OS_KEY == "windows":
+        tasks.append({
+            "id": "win_user_debloat",
+            "name": "Windows Account Debloat (winuser_account_debloat.bat)",
+            "description": "Removes per-user Windows bloatware (OneDrive, Teams, Copilot, Xbox/GameBar, Bing, Clipchamp, etc.) and disables GameDVR prompts.",
+            "recommended": True,
+            "kind": "setting",
+        })
+        tasks.append({
+            "id": "win_show_extensions",
+            "name": "Show File Extensions in Explorer",
+            "description": "Sets HideFileExt = 0 for this user account.",
+            "recommended": True,
+            "kind": "setting",
+        })
+    elif OS_KEY == "linux":
+        if "kde" in sys_info.get("desktop", "").lower() or shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5"):
+            tasks.append({
+                "id": "lin_kde_grid_switcher",
+                "name": "KDE Thumbnail Grid Alt+Tab Switcher",
+                "description": "Sets KWin TabBox layout to Windows-style thumbnail grid for this user.",
+                "recommended": True,
+                "kind": "setting",
+            })
+            tasks.append({
+                "id": "lin_kde_autohide",
+                "name": "KDE Auto-Hide Taskbar",
+                "description": "Sets the KDE Plasma taskbar panel to auto-hide (requires active KDE session or applies on next run).",
+                "recommended": False,
+                "kind": "setting",
+            })
+            tasks.append({
+                "id": "lin_kde_wallpaper",
+                "name": "Set Custom KDE Wallpaper",
+                "description": "Applies a local image path as desktop and lockscreen wallpaper via adminset_user_wallpaper.sh.",
+                "recommended": False,
+                "kind": "wallpaper",
+                "requires_value": True,
+                "placeholder": "/shared/wallpaper.jpg",
+            })
+    elif OS_KEY == "macos":
+        tasks.append({
+            "id": "mac_user_scroll",
+            "name": "Windows-Style Scroll Direction (Per-User)",
+            "description": "Explicitly sets com.apple.swipescrolldirection = false for this user.",
+            "recommended": True,
+            "kind": "setting",
+        })
+        tasks.append({
+            "id": "mac_user_menubar",
+            "name": "Auto-Hide Top Menu Bar (Per-User)",
+            "description": "Explicitly sets _HIHideMenuBar = true for this user.",
+            "recommended": True,
+            "kind": "setting",
+        })
+    return tasks
+
+
+# ---------------------------------------------------------------------------
+# Local User Listing, Creation & Deletion
+# ---------------------------------------------------------------------------
+
+def list_local_users() -> list[dict]:
+    users: list[dict] = []
+    current = (os.environ.get("SUDO_USER") or os.environ.get("USER") or os.environ.get("USERNAME") or "").lower()
+
+    if OS_KEY == "windows":
+        ps = r"""
+$adminSid = 'S-1-5-32-544'
+$adminGroup = (New-Object System.Security.Principal.SecurityIdentifier($adminSid)).Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+$admins = @()
+try { $admins = (Get-LocalGroupMember -Group $adminGroup -ErrorAction SilentlyContinue | ForEach-Object { $_.Name.Split('\')[-1].ToLower() }) } catch {}
+$profiles = @{}
+try {
+    Get-CimInstance Win32_UserProfile | ForEach-Object {
+        if ($_.SID -and $_.LocalPath) { $profiles[$_.SID] = $_.LocalPath }
+    }
+} catch {}
+$skip = @('Administrator','Guest','DefaultAccount','WDAGUtilityAccount')
+$result = Get-LocalUser | Where-Object { $_.Enabled -and ($skip -notcontains $_.Name) } | ForEach-Object {
+    $sid = $_.SID.Value
+    $profPath = if ($profiles.ContainsKey($sid)) { $profiles[$sid] } else { '' }
+    [PSCustomObject]@{
+        username = $_.Name
+        is_admin = ($admins -contains $_.Name.ToLower())
+        profile_exists = ([bool]$profPath -and (Test-Path $profPath))
+        home = $profPath
+        sid = $sid
+    }
+}
+$result | ConvertTo-Json -Compress
+"""
+        rc, out, _ = run_quick(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], timeout=12)
+        if rc == 0 and out:
+            try:
+                parsed = json.loads(out)
+                if isinstance(parsed, dict):
+                    parsed = [parsed]
+                for u in parsed:
+                    uname = u.get("username", "")
+                    is_curr = uname.lower() == current
+                    users.append({
+                        "username": uname,
+                        "is_admin": bool(u.get("is_admin")),
+                        "is_current": is_curr,
+                        "profile_exists": bool(u.get("profile_exists")),
+                        "home": u.get("home") or "",
+                        "sid": u.get("sid") or "",
+                        "execution_mode": "Immediate" if is_curr else "First Login",
+                        "protected": is_curr or uname.lower() in ("administrator", "guest", "defaultaccount", "wdagutilityaccount"),
+                    })
+            except Exception:
+                pass
+
+    elif OS_KEY == "linux":
+        admin_members: set[str] = set()
+        for grp in ("sudo", "wheel", "admin"):
+            rc, out, _ = run_quick(["getent", "group", grp])
+            if rc == 0 and out:
+                parts = out.split(":")
+                if len(parts) >= 4 and parts[3]:
+                    admin_members.update(m.strip() for m in parts[3].split(",") if m.strip())
+        try:
+            for line in Path("/etc/passwd").read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split(":")
+                if len(parts) < 7:
+                    continue
+                uname, _, uid_s, _, _, home, shell = parts[:7]
+                uid = int(uid_s)
+                if uid >= 1000 and uname != "nobody" and not shell.endswith("nologin") and not shell.endswith("false"):
+                    is_curr = uname.lower() == current
+                    users.append({
+                        "username": uname,
+                        "is_admin": uname in admin_members,
+                        "is_current": is_curr,
+                        "profile_exists": Path(home).is_dir(),
+                        "home": home,
+                        "execution_mode": "Immediate",
+                        "protected": is_curr or uid < 1000,
+                    })
+        except Exception:
+            pass
+
+    elif OS_KEY == "macos":
+        rc, out, _ = run_quick(["dscl", ".", "list", "/Users", "UniqueID"])
+        admin_rc, admin_out, _ = run_quick(["dscl", ".", "-read", "/Groups/admin", "GroupMembership"])
+        admin_members = set(admin_out.split()) if admin_rc == 0 else set()
+        if rc == 0:
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) != 2:
+                    continue
+                uname, uid_s = parts
+                try:
+                    uid = int(uid_s)
+                except ValueError:
+                    continue
+                if uid >= 501 and not uname.startswith("_") and uname != "nobody":
+                    rc_h, out_h, _ = run_quick(["dscl", ".", "-read", f"/Users/{uname}", "NFSHomeDirectory"])
+                    home = out_h.split()[-1] if rc_h == 0 and out_h else f"/Users/{uname}"
+                    is_curr = uname.lower() == current
+                    users.append({
+                        "username": uname,
+                        "is_admin": uname in admin_members,
+                        "is_current": is_curr,
+                        "profile_exists": Path(home).is_dir(),
+                        "home": home,
+                        "execution_mode": "Immediate",
+                        "protected": is_curr or uid < 501,
+                    })
+
+    return users
+
+
+def create_user_now(username: str, password: str) -> tuple[bool, str]:
+    username = username.strip()
+    if not username or not password:
+        return False, "Username and password are required."
+    if OS_KEY == "windows":
+        if not re.match(r"^[A-Za-z0-9._-]{1,20}$", username):
+            return False, "Windows usernames must be 1–20 alphanumeric/._- characters."
+        script = REPO_ROOT / "win" / "admin_manage_user.bat"
+        env = os.environ.copy()
+        rc, out, err = run_quick(["cmd", "/c", str(script), "create", username, password], timeout=180, env=env)
+        return rc == 0, (out + "\n" + err).strip()
+    elif OS_KEY == "linux":
+        if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", username):
+            return False, "Linux usernames must match ^[a-z_][a-z0-9_-]{0,31}$."
+        script = REPO_ROOT / "lin" / "admin_manage_user.sh"
+        rc, out, err = run_quick(["bash", str(script), "create", username, password], timeout=60)
+        return rc == 0, (out + "\n" + err).strip()
+    else:
+        if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", username):
+            return False, "macOS usernames must match ^[a-z_][a-z0-9_-]{0,31}$."
+        script = REPO_ROOT / "mac" / "admin_manage_user.sh"
+        rc, out, err = run_quick(["bash", str(script), "create", username, password], timeout=60)
+        return rc == 0, (out + "\n" + err).strip()
+
+
+def delete_user_now(username: str) -> tuple[bool, str]:
+    username = username.strip()
+    if not username:
+        return False, "Username is required."
+    if OS_KEY == "windows":
+        script = REPO_ROOT / "win" / "admin_manage_user.bat"
+        rc, out, err = run_quick(["cmd", "/c", str(script), "delete", username], timeout=120)
+        return rc == 0, (out + "\n" + err).strip()
+    elif OS_KEY == "linux":
+        script = REPO_ROOT / "lin" / "admin_manage_user.sh"
+        rc, out, err = run_quick(["bash", str(script), "delete", username], timeout=60)
+        return rc == 0, (out + "\n" + err).strip()
+    else:
+        script = REPO_ROOT / "mac" / "admin_manage_user.sh"
+        rc, out, err = run_quick(["bash", str(script), "delete", username], timeout=60)
+        return rc == 0, (out + "\n" + err).strip()
+
+
+# ---------------------------------------------------------------------------
+# Sleep Inhibition & Sudo Keepalive Helpers
+# ---------------------------------------------------------------------------
+
+class SleepInhibitor:
+    def __init__(self) -> None:
+        self._proc = None
+
+    def start(self) -> None:
+        try:
+            if OS_KEY == "windows":
+                ES_CONTINUOUS = 0x80000000
+                ES_SYSTEM_REQUIRED = 0x00000001
+                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+            elif OS_KEY == "macos" and shutil.which("caffeinate"):
+                self._proc = subprocess.Popen(
+                    ["caffeinate", "-dimsu", "-w", str(os.getpid())],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            elif OS_KEY == "linux" and shutil.which("systemd-inhibit"):
+                self._proc = subprocess.Popen(
+                    ["systemd-inhibit", "--what=idle:sleep", "--who=CrossOS Setup", "--why=Running OS Setup", "sleep", "28800"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        try:
+            if OS_KEY == "windows":
+                ES_CONTINUOUS = 0x80000000
+                ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+            elif self._proc is not None:
+                self._proc.terminate()
+                self._proc = None
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Execution Plan Builder & Background Runner
+# ---------------------------------------------------------------------------
+
+def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[dict]) -> list[dict]:
+    """Turn UI selections into a deterministic ordered list of executable steps."""
+    selected_ids = set(payload.get("selected_ids") or [])
+    snap_opts = payload.get("snap_cleanup") or {}
+    user_configs = payload.get("user_configs") or {}
+
+    catalog_map = {item["id"]: item for item in catalog_items}
+    steps: list[dict] = []
+
+    # 1. Linux Snap Cleanup (runs BEFORE other installs so Ubuntu starts clean & snap-free!)
+    if OS_KEY == "linux" and snap_opts.get("enabled"):
+        if snap_opts.get("install_deb_firefox_first", True):
+            ff_script = str(REPO_ROOT / "lin" / "installers" / "install_app_firefox.sh")
+            steps.append({
+                "id": "snap_pre_firefox",
+                "title": "Install Native .deb Firefox Before Removing Snap",
+                "category": "snap_cleanup",
+                "target": "System",
+                "mode": "Immediate",
+                "command_preview": ff_script,
+                "_exec": {"type": "script", "path": ff_script},
+            })
+            # Avoid running Firefox twice if also checked in day_to_day
+            selected_ids.discard("lin_firefox")
+
+        if snap_opts.get("backup_user_data", True):
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            bdir = f"/shared/snap_backup_{ts}"
+            steps.append({
+                "id": "snap_backup",
+                "title": f"Back Up Existing ~/snap User Data to {bdir}",
+                "category": "snap_cleanup",
+                "target": "System",
+                "mode": "Immediate",
+                "command_preview": f"mkdir -p {bdir} && copy /home/*/snap -> {bdir}",
+                "_exec": {"type": "lin_snap_backup", "backup_dir": bdir},
+            })
+
+        steps.append({
+            "id": "snap_purge_all",
+            "title": "Remove All Snap Apps, Purge snapd & Block Future Snaps",
+            "category": "snap_cleanup",
+            "target": "System",
+            "mode": "Immediate",
+            "command_preview": "snap remove (all) + apt purge -y snapd + rm -rf /snap /var/snap ~/snap + pin /etc/apt/preferences.d/nosnap.pref",
+            "_exec": {"type": "lin_snap_purge", "delete_user_data": bool(snap_opts.get("delete_user_data", True))},
+        })
+
+    # 2. System Settings -> Base Dev -> IDE -> Day-to-Day (ordered cleanly)
+    category_order = ["system_settings", "base_dev", "ide", "day_to_day"]
+    for cat in category_order:
+        for item in catalog_items:
+            if item["category"] == cat and item["id"] in selected_ids:
+                steps.append({
+                    "id": item["id"],
+                    "title": item["name"],
+                    "category": cat,
+                    "target": "System",
+                    "mode": "Immediate",
+                    "command_preview": item["command_preview"],
+                    "reboot_hint": item.get("reboot_hint", False),
+                    "_exec": item["_exec"],
+                })
+
+    # 3. Per-User Scripts & Settings
+    user_map = {u["username"]: u for u in users}
+    for uname, cfg in user_configs.items():
+        if uname not in user_map:
+            continue
+        uinfo = user_map[uname]
+        tasks = cfg.get("tasks") or []
+        wallpaper_path = (cfg.get("wallpaper_path") or "").strip()
+        if not tasks:
+            continue
+
+        if OS_KEY == "windows":
+            mode = "Immediate" if uinfo.get("is_current") else "First Login"
+            task_labels = ", ".join(tasks)
+            steps.append({
+                "id": f"user_win_{uname}",
+                "title": f"Configure User '{uname}' ({task_labels})",
+                "category": "users",
+                "target": f"User: {uname}",
+                "mode": mode,
+                "command_preview": (
+                    f"Run selected tasks now for active user '{uname}'"
+                    if mode == "Immediate"
+                    else f"Stage C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}.bat + RunOnce hook for '{uname}'"
+                ),
+                "_exec": {
+                    "type": "win_user_tasks",
+                    "username": uname,
+                    "tasks": tasks,
+                    "is_current": bool(uinfo.get("is_current")),
+                    "profile_exists": bool(uinfo.get("profile_exists")),
+                    "home": uinfo.get("home") or "",
+                    "sid": uinfo.get("sid") or "",
+                },
+            })
+        elif OS_KEY == "linux":
+            for tid in tasks:
+                if tid == "lin_kde_wallpaper" and not wallpaper_path:
+                    continue
+                steps.append({
+                    "id": f"user_lin_{uname}_{tid}",
+                    "title": f"User '{uname}': {tid}",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"sudo -H -u {uname} ({tid})",
+                    "_exec": {
+                        "type": "lin_user_task",
+                        "username": uname,
+                        "home": uinfo.get("home") or f"/home/{uname}",
+                        "task": tid,
+                        "wallpaper_path": wallpaper_path,
+                    },
+                })
+        elif OS_KEY == "macos":
+            for tid in tasks:
+                steps.append({
+                    "id": f"user_mac_{uname}_{tid}",
+                    "title": f"User '{uname}': {tid}",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"sudo -H -u {uname} ({tid})",
+                    "_exec": {
+                        "type": "mac_user_task",
+                        "username": uname,
+                        "home": uinfo.get("home") or f"/Users/{uname}",
+                        "task": tid,
+                    },
+                })
+
+    return steps
+
+
+class JobRunner:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.running = False
+        self.cancel_requested = False
+        self.steps: list[dict] = []
+        self.logs: list[str] = []
+        self.subscribers: list[queue.Queue] = []
+        self._active_proc: subprocess.Popen | None = None
+        self._inhibitor = SleepInhibitor()
+
+    def subscribe(self) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=500)
+        with self._lock:
+            self.subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue) -> None:
+        with self._lock:
+            if q in self.subscribers:
+                self.subscribers.remove(q)
+
+    def emit(self, event_type: str, data: dict) -> None:
+        msg = {"event": event_type, "data": data}
+        with self._lock:
+            dead = []
+            for q in self.subscribers:
+                try:
+                    q.put_nowait(msg)
+                except queue.Full:
+                    dead.append(q)
+            for q in dead:
+                self.subscribers.remove(q)
+
+    def log(self, line: str, step_id: str = "") -> None:
+        ts = datetime.now().strftime("%H:%M:%S")
+        entry = f"[{ts}] {line}"
+        with self._lock:
+            self.logs.append(entry)
+            if len(self.logs) > 8000:
+                self.logs = self.logs[-6000:]
+        self.emit("log", {"line": entry, "step_id": step_id})
+
+    def get_state(self) -> dict:
+        with self._lock:
+            public_steps = [{k: v for k, v in s.items() if k != "_exec"} for s in self.steps]
+            return {
+                "running": self.running,
+                "cancel_requested": self.cancel_requested,
+                "steps": public_steps,
+                "log_count": len(self.logs),
+            }
+
+    def start_plan(self, steps: list[dict]) -> tuple[bool, str]:
+        with self._lock:
+            if self.running:
+                return False, "A setup job is already running."
+            self.running = True
+            self.cancel_requested = False
+            self.logs = []
+            self.steps = []
+            for s in steps:
+                copy_s = dict(s)
+                copy_s["status"] = "queued"
+                copy_s["exit_code"] = None
+                copy_s["duration_s"] = None
+                self.steps.append(copy_s)
+
+        t = threading.Thread(target=self._run_worker, daemon=True)
+        t.start()
+        return True, "Started"
+
+    def retry_failed(self) -> tuple[bool, str]:
+        with self._lock:
+            if self.running:
+                return False, "A setup job is already running."
+            failed_steps = [dict(s) for s in self.steps if s.get("status") in ("failed", "cancelled")]
+            if not failed_steps:
+                return False, "No failed steps to retry."
+        return self.start_plan(failed_steps)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancel_requested = True
+            proc = self._active_proc
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self.log("Cancellation requested by user.")
+
+    def _run_subprocess(self, cmd, step_id: str, env=None, shell: bool = False, cwd: str | None = None) -> int:
+        run_env = os.environ.copy()
+        if env:
+            run_env.update(env)
+        if OS_KEY == "macos":
+            run_env.pop("HOMEBREW_ASK", None)
+            run_env["HOMEBREW_NO_ASK"] = "1"
+            run_env["HOMEBREW_NO_ENV_HINTS"] = "1"
+            run_env["NONINTERACTIVE"] = "1"
+            run_env["HOMEBREW_FORCE_BREWED_CURL"] = "1"
+        elif OS_KEY == "linux":
+            run_env["DEBIAN_FRONTEND"] = "noninteractive"
+
+        kwargs = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "env": run_env,
+            "shell": shell,
+            "cwd": cwd or str(REPO_ROOT),
+        }
+        if OS_KEY == "windows":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        proc = subprocess.Popen(cmd, **kwargs)
+        with self._lock:
+            self._active_proc = proc
+
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            if line:
+                self.log(line, step_id)
+
+        rc = proc.wait()
+        with self._lock:
+            self._active_proc = None
+        return rc
+
+    def _execute_step(self, step: dict) -> int:
+        spec = step["_exec"]
+        stype = spec["type"]
+        sid = step["id"]
+
+        if stype == "script":
+            path = spec["path"]
+            if OS_KEY == "windows":
+                return self._run_subprocess(["cmd", "/c", path], sid, cwd=str(Path(path).parent))
+            if OS_KEY == "macos" and get_brew_user() and "install_app_" in path:
+                return self._run_subprocess(["sudo", "-u", get_brew_user(), "bash", path], sid, cwd=str(Path(path).parent))
+            return self._run_subprocess(["bash", path], sid, cwd=str(Path(path).parent))
+
+        if stype == "cmd":
+            return self._run_subprocess(spec["command"], sid, shell=True)
+
+        if stype == "bash":
+            return self._run_subprocess(["bash", "-c", spec["command"]], sid)
+
+        if stype == "winget":
+            wg = get_winget_exe()
+            pkg_id = spec["id"]
+            base_args = [wg, "install", f"--id={pkg_id}", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--source", "winget"]
+            args = base_args + (["--scope", "machine"] if spec.get("scope_machine", True) else [])
+            rc = self._run_subprocess(args, sid)
+            # Winget returns -1978335189 (0x8A15002B) when already installed & up-to-date
+            if rc in (0, -1978335189, 2316632107):
+                return 0
+            # Check if installed despite non-zero, or retry without --scope machine
+            chk_rc, _, _ = run_quick([wg, "list", f"--id={pkg_id}", "-e"], timeout=15)
+            if chk_rc == 0:
+                return 0
+            if spec.get("scope_machine", True):
+                self.log(f"Retrying {pkg_id} with default installer scope...", sid)
+                rc2 = self._run_subprocess(base_args, sid)
+                if rc2 in (0, -1978335189, 2316632107):
+                    return 0
+                return rc2
+            return rc
+
+        if stype == "win_system_settings":
+            cmds = [
+                'reg add HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\Appx /f /t REG_DWORD /v "AllowDevelopmentWithoutDevLicense" /d 1',
+                'reg add HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\FileSystem /f /t REG_DWORD /v "LongPathsEnabled" /d 1',
+                'reg add "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" /v "HideFileExt" /t REG_DWORD /d 0 /f',
+                'reg add "HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\Explorer" /v "ShowRunasDifferentuserinStart" /t REG_DWORD /d 1 /f',
+                'reg add "HKEY_CLASSES_ROOT\\*\\shell\\runasuser" /v "Extended" /t REG_SZ /d "" /f',
+                'reg add "HKEY_CLASSES_ROOT\\*\\shell\\runasuser" /v "SuppressionPolicy" /t REG_DWORD /d 0x00000040 /f',
+                'powercfg /change standby-timeout-ac 480',
+                'powercfg /change monitor-timeout-ac 60',
+            ]
+            for c in cmds:
+                rc = self._run_subprocess(c, sid, shell=True)
+                if rc != 0:
+                    return rc
+            return 0
+
+        if stype == "win_system_debloat":
+            ps_script = r"""
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent" /f /t REG_DWORD /v "DisableWindowsConsumerFeatures" /d 1 | Out-Null
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent" /f /t REG_DWORD /v "DisableSoftLanding" /d 1 | Out-Null
+$bloat = @('Clipchamp.Clipchamp','Microsoft.BingNews','Microsoft.BingSearch','Microsoft.BingWeather','Microsoft.Copilot','Microsoft.GamingApp','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.MicrosoftStickyNotes','Microsoft.OutlookForWindows','Microsoft.Paint','Microsoft.People','Microsoft.PowerAutomateDesktop','Microsoft.StartExperiencesApp','Microsoft.Todos','Microsoft.WindowsCamera','Microsoft.WindowsFeedbackHub','Microsoft.Xbox.TCUI','Microsoft.XboxApp','Microsoft.XboxGameOverlay','Microsoft.XboxGamingOverlay','Microsoft.XboxIdentityProvider','Microsoft.XboxSpeechToTextOverlay','Microsoft.YourPhone','Microsoft.ZuneMusic','Microsoft.ZuneVideo','MicrosoftCorporationII.QuickAssist','MicrosoftTeams','MSTeams','MicrosoftWindows.Client.WebExperience')
+Get-AppxProvisionedPackage -Online | Where-Object { $n = $_.DisplayName; $bloat | Where-Object { $n -like ('*' + $_ + '*') } } | ForEach-Object {
+    Write-Host ('Removing provisioned package: ' + $_.DisplayName)
+    Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
+}
+reg load HKU\CrossOSDefaultUser "C:\Users\Default\NTUSER.DAT" 2>$null
+if ($LASTEXITCODE -eq 0) {
+    reg delete "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\Run" /v "OneDriveSetup" /f 2>$null | Out-Null
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\GameDVR" /f /t REG_DWORD /v "AppCaptureEnabled" /d 0 | Out-Null
+    reg add "HKU\CrossOSDefaultUser\System\GameConfigStore" /f /t REG_DWORD /v "GameDVR_Enabled" /d 0 | Out-Null
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SilentInstalledAppsEnabled" /d 0 | Out-Null
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "PreInstalledAppsEnabled" /d 0 | Out-Null
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "OemPreInstalledAppsEnabled" /d 0 | Out-Null
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /f /t REG_DWORD /v "HideFileExt" /d 0 | Out-Null
+    reg unload HKU\CrossOSDefaultUser 2>$null | Out-Null
+}
+Write-Host 'System-wide Windows debloat completed.'
+"""
+            return self._run_subprocess(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script], sid)
+
+        if stype == "win_python_all":
+            wg = get_winget_exe()
+            for ver in ("3.8", "3.9", "3.10", "3.11", "3.12", "3.13", "3.14"):
+                if self.cancel_requested:
+                    return 1
+                self.log(f"Installing Python {ver}...", sid)
+                self._run_subprocess([wg, "install", f"--id=Python.Python.{ver}", "-e", "--silent", "--accept-package-agreements", "--accept-source-agreements", "--scope", "machine", "--source", "winget"], sid)
+            if not os.path.exists(r"C:\Windows\python3.exe") and os.path.exists(r"C:\Windows\py.exe"):
+                self._run_subprocess(r'mklink C:\Windows\python3.exe C:\Windows\py.exe', sid, shell=True)
+            return 0
+
+        if stype == "brew_formula":
+            brew = get_brew_exe()
+            brew_user = get_brew_user()
+            prefix = ["sudo", "-u", brew_user] if brew_user else []
+            return self._run_subprocess(prefix + [brew, "install", "--formula"] + spec["packages"], sid)
+
+        if stype == "brew_cask":
+            brew = get_brew_exe()
+            brew_user = get_brew_user()
+            prefix = ["sudo", "-u", brew_user] if brew_user else []
+            token = spec["token"]
+            app_path = spec.get("app_path", "")
+            chk_rc, _, _ = run_quick(prefix + [brew, "list", "--cask", token], timeout=10)
+            if chk_rc == 0:
+                return self._run_subprocess(prefix + [brew, "upgrade", "--cask", token], sid)
+            if app_path and os.path.isdir(app_path):
+                return self._run_subprocess(prefix + [brew, "install", "--cask", "--force", token], sid)
+            return self._run_subprocess(prefix + [brew, "install", "--cask", token], sid)
+
+        if stype == "mac_python_all":
+            brew = get_brew_exe()
+            brew_user = get_brew_user()
+            prefix = ["sudo", "-u", brew_user] if brew_user else []
+            self._run_subprocess(prefix + [brew, "install", "--formula", "python@3.10"], sid)
+            rc = self._run_subprocess(prefix + [brew, "install", "--formula", "python@3.11", "python@3.12", "python@3.13", "python@3.14", "python3"], sid)
+            bprefix = "/opt/homebrew/bin" if platform.machine().lower() in ("arm64", "aarch64") else "/usr/local/bin"
+            if os.path.exists(f"{bprefix}/python3") and not os.path.exists(f"{bprefix}/python"):
+                self._run_subprocess(["sudo", "ln", "-s", f"{bprefix}/python3", f"{bprefix}/python"], sid)
+            return rc
+
+        if stype == "mac_git_stack":
+            brew = get_brew_exe()
+            brew_user = get_brew_user()
+            prefix = ["sudo", "-u", brew_user] if brew_user else []
+            rc = self._run_subprocess(prefix + [brew, "install", "--formula", "wget", "curl", "git-xet", "git-lfs", "gh"], sid)
+            self._run_subprocess(["sudo", "git", "config", "--system", "core.autocrlf", "input"], sid)
+            self._run_subprocess(["sudo", "git", "lfs", "install", "--system"], sid)
+            self._run_subprocess(prefix + ["git", "xet", "install"], sid)
+            return rc
+
+        if stype == "mac_mpv":
+            rc1 = self._execute_step({"id": sid, "_exec": {"type": "brew_formula", "packages": ["mpv"]}})
+            rc2 = self._execute_step({"id": sid, "_exec": {"type": "brew_cask", "token": "stolendata-mpv", "app_path": "/Applications/mpv.app"}})
+            return 0 if (rc1 == 0 and rc2 == 0) else (rc2 or rc1)
+
+        if stype == "mac_veracrypt":
+            brew = get_brew_exe()
+            brew_user = get_brew_user()
+            prefix = ["sudo", "-u", brew_user] if brew_user else []
+            chk_rc, _, _ = run_quick(prefix + [brew, "list", "--cask", "veracrypt"], timeout=10)
+            if chk_rc == 0:
+                return self._run_subprocess(prefix + [brew, "upgrade", "--cask", "veracrypt"], sid)
+            return self._execute_step({"id": sid, "_exec": {"type": "brew_cask", "token": "veracrypt-fuse-t", "app_path": "/Applications/VeraCrypt.app"}})
+
+        if stype == "lin_snap_backup":
+            bdir = spec["backup_dir"]
+            cmd = f"""
+set -e
+mkdir -p "{bdir}"
+chmod 0755 "{bdir}"
+for d in /home/*/snap /root/snap; do
+    if [ -d "$d" ]; then
+        u="$(basename "$(dirname "$d")")"
+        echo "Backing up $d -> {bdir}/$u"
+        cp -a "$d" "{bdir}/$u"
+    fi
+done
+echo "Snap user data backup saved to {bdir}"
+"""
+            return self._run_subprocess(["bash", "-c", cmd], sid)
+
+        if stype == "lin_snap_purge":
+            del_user = "1" if spec.get("delete_user_data", True) else "0"
+            cmd = f"""
+export DEBIAN_FRONTEND=noninteractive
+if command -v snap >/dev/null 2>&1; then
+    echo "Removing installed snap packages..."
+    for pass in 1 2 3 4; do
+        snaps=$(snap list 2>/dev/null | awk 'NR>1 {{print $1}}' | grep -Ev '^(bare|core|core[0-9]+|snapd)$' || true)
+        [ -z "$snaps" ] && break
+        for s in $snaps; do
+            echo "  snap remove --purge $s"
+            snap remove --purge "$s" || true
+        done
+    done
+    for base in $(snap list 2>/dev/null | awk 'NR>1 {{print $1}}' | grep -Ev '^snapd$' || true); do
+        echo "  snap remove --purge $base"
+        snap remove --purge "$base" || true
+    done
+    snap remove --purge snapd 2>/dev/null || true
+fi
+
+echo "Stopping and disabling snapd services..."
+systemctl stop snapd.socket snapd.service snapd.seeded.service 2>/dev/null || true
+systemctl disable snapd.socket snapd.service snapd.seeded.service 2>/dev/null || true
+systemctl mask snapd.service snapd.socket 2>/dev/null || true
+
+echo "Purging snapd package..."
+apt-get purge -y snapd gnome-software-plugin-snap 2>/dev/null || apt-get purge -y snapd || true
+apt-get autoremove -y || true
+
+echo "Removing snap system directories..."
+rm -rf /snap /var/snap /var/lib/snapd /var/cache/snapd /usr/lib/snapd /etc/snapd
+
+if [ "{del_user}" = "1" ]; then
+    echo "Removing per-user ~/snap directories..."
+    rm -rf /home/*/snap /root/snap
+fi
+
+echo "Pinning apt to block future snapd reinstallation..."
+cat > /etc/apt/preferences.d/nosnap.pref << 'EOF'
+Package: snapd
+Pin: release a=*
+Pin-Priority: -10
+EOF
+apt-get update || true
+echo "Snap completely removed and blocked."
+"""
+            return self._run_subprocess(["bash", "-c", cmd], sid)
+
+        if stype == "lin_user_task":
+            uname = spec["username"]
+            home = spec["home"]
+            task = spec["task"]
+            if task == "user_dev_install":
+                script = str(REPO_ROOT / "lin" / "user_dev_install.sh")
+                return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
+            if task == "lin_kde_grid_switcher":
+                cmd = f"""
+KWC=$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)
+if [ -n "$KWC" ]; then
+    sudo -H -u "{uname}" mkdir -p "{home}/.config"
+    sudo -H -u "{uname}" "$KWC" --file "{home}/.config/kwinrc" --group TabBox --key LayoutName "thumbnail_grid"
+    echo "Set KDE thumbnail_grid task switcher for {uname}."
+else
+    echo "kwriteconfig not found; skipping."
+fi
+"""
+                return self._run_subprocess(["bash", "-c", cmd], sid)
+            if task == "lin_kde_autohide":
+                script = str(REPO_ROOT / "lin" / "settings" / "user_autohide_taskbat.sh")
+                return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
+            if task == "lin_kde_wallpaper":
+                script = str(REPO_ROOT / "lin" / "settings" / "adminset_user_wallpaper.sh")
+                return self._run_subprocess(["bash", script, uname, spec["wallpaper_path"]], sid)
+            return 0
+
+        if stype == "mac_user_task":
+            uname = spec["username"]
+            task = spec["task"]
+            if task == "user_dev_install":
+                script = str(REPO_ROOT / "mac" / "user_dev_install.sh")
+                return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
+            if task == "mac_user_scroll":
+                return self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "com.apple.swipescrolldirection", "-bool", "false"], sid)
+            if task == "mac_user_menubar":
+                rc1 = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "_HIHideMenuBar", "-bool", "true"], sid)
+                rc2 = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleMenuBarVisibleInFullscreen", "-bool", "false"], sid)
+                return rc1 or rc2
+            return 0
+
+        if stype == "win_user_tasks":
+            return self._execute_win_user_tasks(spec, sid)
+
+        self.log(f"Unknown execution type: {stype}", sid)
+        return 1
+
+    def _execute_win_user_tasks(self, spec: dict, sid: str) -> int:
+        uname = spec["username"]
+        tasks = spec["tasks"]
+        is_current = spec["is_current"]
+
+        # Stage reusable scripts in C:\ProgramData\crossos_setup so standard users can execute them
+        stage_dir = Path(r"C:\ProgramData\crossos_setup")
+        tasks_dir = stage_dir / "user_tasks"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        tasks_dir.mkdir(parents=True, exist_ok=True)
+
+        for src, dst_name in (
+            (REPO_ROOT / "win" / "user_dev_install.bat", "user_dev_install.bat"),
+            (REPO_ROOT / "winuser_account_debloat.bat", "winuser_account_debloat.bat"),
+        ):
+            if src.exists():
+                shutil.copy2(src, stage_dir / dst_name)
+
+        self._run_subprocess(["icacls", str(stage_dir), "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"], sid)
+
+        # Build the per-user batch script
+        lines = ["@echo off", f"echo Running CrossOS per-user tasks for %USERNAME%..."]
+        if "win_show_extensions" in tasks:
+            lines.append('reg add "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" /v "HideFileExt" /t REG_DWORD /d 0 /f')
+        if "win_user_debloat" in tasks:
+            lines.append(r'if exist "C:\ProgramData\crossos_setup\winuser_account_debloat.bat" call "C:\ProgramData\crossos_setup\winuser_account_debloat.bat"')
+        if "user_dev_install" in tasks:
+            lines.append(r'if exist "C:\ProgramData\crossos_setup\user_dev_install.bat" call "C:\ProgramData\crossos_setup\user_dev_install.bat"')
+
+        user_bat = tasks_dir / f"{uname}.bat"
+        user_bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        self._run_subprocess(["icacls", str(user_bat), "/grant", "*S-1-5-32-545:(RX)"], sid)
+
+        if is_current:
+            self.log(f"Running per-user script immediately for current user '{uname}'...", sid)
+            return self._run_subprocess(["cmd", "/c", str(user_bat)], sid)
+
+        # For other users: stage a generic dispatcher in Default\NTUSER.DAT (for brand-new profiles)
+        # AND directly in the user's own hive if their profile already exists!
+        dispatcher_cmd = r'cmd /c if exist "C:\ProgramData\crossos_setup\user_tasks\%USERNAME%.bat" call "C:\ProgramData\crossos_setup\user_tasks\%USERNAME%.bat"'
+        ps_hook = f"""
+$uname = $env:CROSSOS_TARGET_USER
+$sid = $env:CROSSOS_TARGET_SID
+$homePath = $env:CROSSOS_TARGET_HOME
+$cmd = $env:CROSSOS_DISPATCH_CMD
+
+# 1. If user already has an active loaded hive in HKU\\<SID>, register RunOnce directly
+if ($sid -and (Test-Path ("Registry::HKEY_USERS\\" + $sid))) {{
+    reg add ("HKU\\" + $sid + "\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce") /f /t REG_SZ /v "CrossOSUserSetup" /d ('cmd /c "C:\\ProgramData\\crossos_setup\\user_tasks\\' + $uname + '.bat"') | Out-Null
+    Write-Host ("Registered RunOnce directly in loaded hive for " + $uname)
+}} elseif ($homePath -and (Test-Path (Join-Path $homePath "NTUSER.DAT"))) {{
+    $dat = Join-Path $homePath "NTUSER.DAT"
+    reg load HKU\\CrossOSTargetUser "$dat" 2>$null
+    if ($LASTEXITCODE -eq 0) {{
+        reg add "HKU\\CrossOSTargetUser\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /f /t REG_SZ /v "CrossOSUserSetup" /d ('cmd /c "C:\\ProgramData\\crossos_setup\\user_tasks\\' + $uname + '.bat"') | Out-Null
+        reg unload HKU\\CrossOSTargetUser 2>$null | Out-Null
+        Write-Host ("Registered RunOnce in NTUSER.DAT for existing profile " + $uname)
+    }}
+}} else {{
+    # 2. Newly created user (profile not initialized yet): install per-username dispatcher in Default User hive
+    reg load HKU\\CrossOSDefaultUser "C:\\Users\\Default\\NTUSER.DAT" 2>$null
+    if ($LASTEXITCODE -eq 0) {{
+        reg add "HKU\\CrossOSDefaultUser\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce" /f /t REG_SZ /v "CrossOSUserSetup" /d $cmd | Out-Null
+        reg unload HKU\\CrossOSDefaultUser 2>$null | Out-Null
+        Write-Host ("Staged first-login per-user dispatcher in Default User hive for " + $uname)
+    }} else {{
+        Write-Host "Warning: Could not load Default User registry hive."
+        exit 1
+    }}
+}}
+"""
+        return self._run_subprocess(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_hook],
+            sid,
+            env={
+                "CROSSOS_TARGET_USER": uname,
+                "CROSSOS_TARGET_SID": spec.get("sid", ""),
+                "CROSSOS_TARGET_HOME": spec.get("home", ""),
+                "CROSSOS_DISPATCH_CMD": dispatcher_cmd,
+            },
+        )
+
+    def _sudo_keepalive_loop(self, stop_event: threading.Event) -> None:
+        if OS_KEY not in ("linux", "macos") or os.geteuid() == 0:
+            return
+        while not stop_event.wait(45):
+            run_quick(["sudo", "-n", "true"], timeout=5)
+
+    def _run_worker(self) -> None:
+        self._inhibitor.start()
+        stop_ka = threading.Event()
+        ka_thread = threading.Thread(target=self._sudo_keepalive_loop, args=(stop_ka,), daemon=True)
+        ka_thread.start()
+
+        self.emit("run_started", self.get_state())
+        self.log(f"=== CrossOS Setup started ({len(self.steps)} steps) ===")
+
+        try:
+            for idx, step in enumerate(self.steps):
+                if self.cancel_requested:
+                    step["status"] = "cancelled"
+                    self.emit("step_update", {"index": idx, "step": {k: v for k, v in step.items() if k != "_exec"}})
+                    continue
+
+                step["status"] = "running"
+                t0 = time.monotonic()
+                self.emit("step_update", {"index": idx, "step": {k: v for k, v in step.items() if k != "_exec"}})
+                self.log(f"--- [{idx + 1}/{len(self.steps)}] {step['title']} ---", step["id"])
+
+                try:
+                    rc = self._execute_step(step)
+                except Exception as exc:
+                    self.log(f"ERROR: {exc}", step["id"])
+                    rc = 1
+
+                step["duration_s"] = round(time.monotonic() - t0, 1)
+                step["exit_code"] = rc
+                if self.cancel_requested and rc != 0:
+                    step["status"] = "cancelled"
+                else:
+                    step["status"] = "done" if rc == 0 else "failed"
+
+                self.log(
+                    f"--- Finished '{step['title']}' ({step['status']}, exit={rc}, {step['duration_s']}s) ---",
+                    step["id"],
+                )
+                self.emit("step_update", {"index": idx, "step": {k: v for k, v in step.items() if k != "_exec"}})
+        finally:
+            stop_ka.set()
+            self._inhibitor.stop()
+            with self._lock:
+                self.running = False
+            self.log("=== CrossOS Setup finished ===")
+            self.emit("run_finished", self.get_state())
+
+
+# ---------------------------------------------------------------------------
+# Local HTTP Server (Strict 127.0.0.1 + Per-Session Token Auth + SSE)
+# ---------------------------------------------------------------------------
+
+class CrossOSState:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.runner = JobRunner()
+        self.sys_info: dict = {}
+        self.catalog: list[dict] = []
+        self.snaps: dict = {}
+        self.users: list[dict] = []
+        self.user_tasks: list[dict] = []
+        self._scan_lock = threading.Lock()
+        self.rescan()
+
+    def rescan(self) -> dict:
+        with self._scan_lock:
+            self.sys_info = get_system_info()
+            scanner = InstalledScanner()
+            self.catalog = build_catalog(self.sys_info, scanner)
+            self.snaps = inspect_snaps()
+            self.users = list_local_users()
+            self.user_tasks = get_user_tasks_catalog(self.sys_info)
+            return self.public_snapshot()
+
+    def public_snapshot(self) -> dict:
+        return {
+            "system": self.sys_info,
+            "catalog": [{k: v for k, v in item.items() if k != "_exec"} for item in self.catalog],
+            "snaps": self.snaps,
+            "users": self.users,
+            "user_tasks": self.user_tasks,
+            "job": self.runner.get_state(),
+        }
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def make_handler(state: CrossOSState):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            # Keep terminal output clean; only log errors if needed
+            pass
+
+        def _check_host(self) -> bool:
+            host = (self.headers.get("Host") or "").split(":")[0].lower()
+            return host in ("127.0.0.1", "localhost", "")
+
+        def _check_token(self, query_params: dict) -> bool:
+            hdr_tok = self.headers.get("X-CrossOS-Token", "")
+            qs_tok = (query_params.get("token") or [""])[0]
+            return secrets.compare_digest(hdr_tok, state.token) or secrets.compare_digest(qs_tok, state.token)
+
+        def _send_json(self, payload: dict, status: int = 200) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_file(self, path: Path, content_type: str) -> None:
+            if not path.exists() or not path.is_file():
+                self.send_error(404)
+                return
+            data = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self) -> None:
+            if not self._check_host():
+                self.send_error(403, "Forbidden host")
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            route = parsed.path
+
+            if route in ("/", "/index.html"):
+                self._send_file(APP_DIR / "index.html", "text/html; charset=utf-8")
+                return
+            if route == "/styles.css":
+                self._send_file(APP_DIR / "styles.css", "text/css; charset=utf-8")
+                return
+            if route == "/app.js":
+                self._send_file(APP_DIR / "app.js", "application/javascript; charset=utf-8")
+                return
+
+            if route.startswith("/api/"):
+                if not self._check_token(qs):
+                    self._send_json({"error": "Invalid or missing session token"}, status=401)
+                    return
+
+                if route == "/api/state":
+                    self._send_json(state.public_snapshot())
+                    return
+
+                if route == "/api/log":
+                    text = "\n".join(state.runner.logs).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Disposition", 'attachment; filename="crossos-setup.log"')
+                    self.send_header("Content-Length", str(len(text)))
+                    self.end_headers()
+                    self.wfile.write(text)
+                    return
+
+                if route == "/api/events":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
+                    q = state.runner.subscribe()
+                    try:
+                        # Send initial heartbeat + existing log tail
+                        init_payload = json.dumps({"job": state.runner.get_state(), "logs": state.runner.logs[-400:]})
+                        self.wfile.write(f"event: init\ndata: {init_payload}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        while True:
+                            try:
+                                msg = q.get(timeout=15)
+                                frame = f"event: {msg['event']}\ndata: {json.dumps(msg['data'])}\n\n"
+                                self.wfile.write(frame.encode("utf-8"))
+                                self.wfile.flush()
+                            except queue.Empty:
+                                self.wfile.write(b": ping\n\n")
+                                self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    finally:
+                        state.runner.unsubscribe(q)
+                    return
+
+            self.send_error(404)
+
+        def do_POST(self) -> None:
+            if not self._check_host():
+                self.send_error(403, "Forbidden host")
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+            route = parsed.path
+
+            if not self._check_token(qs):
+                self._send_json({"error": "Invalid or missing session token"}, status=401)
+                return
+
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json({"error": f"Invalid JSON: {exc}"}, status=400)
+                return
+
+            if route == "/api/scan":
+                self._send_json(state.rescan())
+                return
+
+            if route == "/api/plan":
+                steps = build_execution_plan(body, state.catalog, state.users)
+                public_steps = [{k: v for k, v in s.items() if k != "_exec"} for s in steps]
+                self._send_json({"steps": public_steps})
+                return
+
+            if route == "/api/run":
+                steps = build_execution_plan(body, state.catalog, state.users)
+                if not steps:
+                    self._send_json({"error": "No steps selected."}, status=400)
+                    return
+                ok, msg = state.runner.start_plan(steps)
+                self._send_json({"ok": ok, "message": msg, "job": state.runner.get_state()}, status=200 if ok else 409)
+                return
+
+            if route == "/api/retry-failed":
+                ok, msg = state.runner.retry_failed()
+                self._send_json({"ok": ok, "message": msg, "job": state.runner.get_state()}, status=200 if ok else 409)
+                return
+
+            if route == "/api/cancel":
+                state.runner.cancel()
+                self._send_json({"ok": True})
+                return
+
+            if route == "/api/users/create":
+                ok, msg = create_user_now(body.get("username", ""), body.get("password", ""))
+                state.users = list_local_users()
+                self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                return
+
+            if route == "/api/users/delete":
+                ok, msg = delete_user_now(body.get("username", ""))
+                state.users = list_local_users()
+                self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                return
+
+            self.send_error(404)
+
+    return Handler
+
+
+def open_browser_safely(url: str) -> None:
+    """Open URL in desktop browser (dropping root to SUDO_USER on Linux)."""
+    try:
+        if OS_KEY == "linux" and os.geteuid() == 0 and os.environ.get("SUDO_USER"):
+            sudo_user = os.environ["SUDO_USER"]
+            env = os.environ.copy()
+            env.setdefault("DISPLAY", ":0")
+            subprocess.Popen(
+                ["sudo", "-u", sudo_user, "-E", "xdg-open", url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+            return
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
+def pick_free_port(preferred: int) -> int:
+    if preferred > 0:
+        return preferred
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="CrossOS Setup Central Web App")
+    parser.add_argument("--port", type=int, default=0, help="Port to bind on 127.0.0.1 (0 = auto)")
+    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser")
+    args = parser.parse_args()
+
+    if not (APP_DIR / "index.html").exists():
+        print(f"Error: Web UI files not found at {APP_DIR}", file=sys.stderr)
+        return 1
+
+    print("CrossOS Setup: Scanning system, installed apps, and users...", flush=True)
+    token = secrets.token_urlsafe(24)
+    state = CrossOSState(token)
+
+    port = pick_free_port(args.port)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
+    url = f"http://127.0.0.1:{port}/?token={token}"
+
+    print("", flush=True)
+    print("============================================================", flush=True)
+    print(f"  CrossOS Setup Control Center v{APP_VERSION}", flush=True)
+    print(f"  OS: {state.sys_info['os_pretty']} ({state.sys_info['arch']})", flush=True)
+    print(f"  Open in browser: {url}", flush=True)
+    print("  Press Ctrl+C to stop.", flush=True)
+    print("============================================================", flush=True)
+    print("", flush=True)
+
+    if not args.no_browser:
+        threading.Timer(0.6, open_browser_safely, args=(url,)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down CrossOS Setup...")
+        server.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

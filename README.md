@@ -18,6 +18,25 @@ That's exactly what this project aims to do:
 
 And the best part: no complicated intallations! The installation and setup is silent and automated. Start the script, grab a coffee, and come back to a machine that's ready to work as you are already used to - safely and efficiently.
 
+## Quick Start: CrossOS Setup Control Center (Fresh OS — 1-Line Launch)
+
+Paste the single line for your OS into a terminal on a **completely fresh system** (from an admin account). It automatically bootstraps what is needed, elevates cleanly, and opens the local browser-based Control Center to detect installed software, remove Snaps on Linux, configure OS settings, install grouped app suites (**Base Developer**, **IDE**, **Day-to-Day Tools**), and create/configure standard user accounts:
+
+- **Windows 11 (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_win.ps1 | iex
+  ```
+- **Linux (Ubuntu / Kubuntu Terminal):**
+  ```bash
+  bash -c "$(wget -qO- https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_linux.sh)"
+  ```
+- **macOS (Terminal — admin user, do not prefix with `sudo`):**
+  ```bash
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_mac.sh)"
+  ```
+
+*(Prefer standalone CLI scripts? You can still run `06x_install_dev_core_setup`, `07x_install_dev_ide`, `10x_install_commonapps`, and `admin_manage_user` directly in `win/`, `lin/`, or `mac/` as documented below.)*
+
 ## Vision
 
 This project focuses on:
