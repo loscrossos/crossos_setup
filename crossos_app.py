@@ -33,7 +33,7 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
@@ -1176,8 +1176,101 @@ def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
     return items
 
 
+def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
+    """OS-specific tweaks set system-wide by default, with per-user override support (inherit/enable/disable)."""
+    tweaks: list[dict] = []
+    if OS_KEY == "windows":
+        nav_all = scanner.check_windows_reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "NavPaneShowAllFolders", 1
+        )
+        expand_cur = scanner.check_windows_reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "NavPaneExpandToCurrentFolder", 1
+        )
+        show_ext = scanner.check_windows_reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "HideFileExt", 0
+        )
+        show_hidden = scanner.check_windows_reg_dword(
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced", "Hidden", 1
+        )
+        tweaks.extend([
+            {
+                "id": "win_explorer_nav_pane",
+                "name": "Explorer Tree View (Navigation Pane) Always On",
+                "description": "Keeps the File Explorer left navigation tree always visible and shows all folders (PageSpaceControlSizer + NavPaneShowAllFolders).",
+                "default_enabled": True,
+                "current_state": nav_all,
+                "supports_user_override": True,
+            },
+            {
+                "id": "win_explorer_expand_folder",
+                "name": "Explorer Tree View Follows Open Folder",
+                "description": "Automatically expands the left navigation tree to follow whichever folder you open (NavPaneExpandToCurrentFolder = 1).",
+                "default_enabled": True,
+                "current_state": expand_cur,
+                "supports_user_override": True,
+            },
+            {
+                "id": "win_show_file_ext",
+                "name": "Show File Extensions (File Suffix View)",
+                "description": "Always shows file extensions like .txt, .py, .exe in File Explorer (HideFileExt = 0).",
+                "default_enabled": True,
+                "current_state": show_ext,
+                "supports_user_override": True,
+            },
+            {
+                "id": "win_show_hidden_files",
+                "name": "Show Hidden Files & Folders",
+                "description": "Displays hidden files and folders in File Explorer (Hidden = 1).",
+                "default_enabled": False,
+                "current_state": show_hidden,
+                "supports_user_override": True,
+            },
+        ])
+    elif OS_KEY == "linux":
+        switcher_ok = Path("/etc/dconf/db/local.d/00-windows-alt-tab").exists() or Path("/etc/xdg/kwinrc").exists()
+        tweaks.append({
+            "id": "lin_win_switcher",
+            "name": "Windows-Style Alt+Tab Task Switcher",
+            "description": "Switches individual windows with Alt+Tab (GNOME switch-windows / KDE KWin thumbnail_grid). System-wide default, overridable per user.",
+            "default_enabled": True,
+            "current_state": switcher_ok,
+            "supports_user_override": True,
+        })
+        if "kde" in sys_info.get("desktop", "").lower() or shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5"):
+            tweaks.append({
+                "id": "lin_kde_autohide",
+                "name": "KDE Plasma Auto-Hide Taskbar",
+                "description": "Sets the KDE Plasma taskbar panel to auto-hide (applies per user).",
+                "default_enabled": False,
+                "current_state": False,
+                "supports_user_override": True,
+            })
+    elif OS_KEY == "macos":
+        rc_sc, out_sc, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection"])
+        rc_mb, out_mb, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar"])
+        tweaks.extend([
+            {
+                "id": "mac_scroll_windows",
+                "name": "Windows-Style Mouse Scroll Direction",
+                "description": "Disables macOS 'Natural' scrolling globally (/Library/Preferences/.GlobalPreferences), overridable per user.",
+                "default_enabled": True,
+                "current_state": (rc_sc == 0 and out_sc.strip() == "0"),
+                "supports_user_override": True,
+            },
+            {
+                "id": "mac_autohide_menubar",
+                "name": "Auto-Hide Top Menu Bar",
+                "description": "Automatically hides the top menu bar on desktop & full screen globally, overridable per user.",
+                "default_enabled": True,
+                "current_state": (rc_mb == 0 and out_mb.strip() == "1"),
+                "supports_user_override": True,
+            },
+        ])
+    return tweaks
+
+
 def get_user_tasks_catalog(sys_info: dict) -> list[dict]:
-    """Per-user selectable scripts/settings shown under each user card."""
+    """Per-user selectable scripts shown under each user card (OS tweaks & wallpaper have dedicated controls)."""
     tasks = [
         {
             "id": "user_dev_install",
@@ -1195,58 +1288,11 @@ def get_user_tasks_catalog(sys_info: dict) -> list[dict]:
             "recommended": True,
             "kind": "setting",
         })
-        tasks.append({
-            "id": "win_show_extensions",
-            "name": "Show File Extensions in Explorer",
-            "description": "Sets HideFileExt = 0 for this user account.",
-            "recommended": True,
-            "kind": "setting",
-        })
-    elif OS_KEY == "linux":
-        if "kde" in sys_info.get("desktop", "").lower() or shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5"):
-            tasks.append({
-                "id": "lin_kde_grid_switcher",
-                "name": "KDE Thumbnail Grid Alt+Tab Switcher",
-                "description": "Sets KWin TabBox layout to Windows-style thumbnail grid for this user.",
-                "recommended": True,
-                "kind": "setting",
-            })
-            tasks.append({
-                "id": "lin_kde_autohide",
-                "name": "KDE Auto-Hide Taskbar",
-                "description": "Sets the KDE Plasma taskbar panel to auto-hide (requires active KDE session or applies on next run).",
-                "recommended": False,
-                "kind": "setting",
-            })
-            tasks.append({
-                "id": "lin_kde_wallpaper",
-                "name": "Set Custom KDE Wallpaper",
-                "description": "Applies a local image path as desktop and lockscreen wallpaper via adminset_user_wallpaper.sh.",
-                "recommended": False,
-                "kind": "wallpaper",
-                "requires_value": True,
-                "placeholder": "/shared/wallpaper.jpg",
-            })
-    elif OS_KEY == "macos":
-        tasks.append({
-            "id": "mac_user_scroll",
-            "name": "Windows-Style Scroll Direction (Per-User)",
-            "description": "Explicitly sets com.apple.swipescrolldirection = false for this user.",
-            "recommended": True,
-            "kind": "setting",
-        })
-        tasks.append({
-            "id": "mac_user_menubar",
-            "name": "Auto-Hide Top Menu Bar (Per-User)",
-            "description": "Explicitly sets _HIHideMenuBar = true for this user.",
-            "recommended": True,
-            "kind": "setting",
-        })
     return tasks
 
 
 # ---------------------------------------------------------------------------
-# Local User Listing, Creation & Deletion
+# Local User Listing, Creation, Account Editing & Deletion
 # ---------------------------------------------------------------------------
 
 def list_local_users() -> list[dict]:
@@ -1271,6 +1317,7 @@ $result = Get-LocalUser | Where-Object { $_.Enabled -and ($skip -notcontains $_.
     $profPath = if ($profiles.ContainsKey($sid)) { $profiles[$sid] } else { '' }
     [PSCustomObject]@{
         username = $_.Name
+        display_name = if ($_.FullName) { $_.FullName } else { $_.Name }
         is_admin = ($admins -contains $_.Name.ToLower())
         profile_exists = ([bool]$profPath -and (Test-Path $profPath))
         home = $profPath
@@ -1290,6 +1337,7 @@ $result | ConvertTo-Json -Compress
                     is_curr = uname.lower() == current
                     users.append({
                         "username": uname,
+                        "display_name": (u.get("display_name") or uname).strip(),
                         "is_admin": bool(u.get("is_admin")),
                         "is_current": is_curr,
                         "profile_exists": bool(u.get("profile_exists")),
@@ -1314,12 +1362,14 @@ $result | ConvertTo-Json -Compress
                 parts = line.split(":")
                 if len(parts) < 7:
                     continue
-                uname, _, uid_s, _, _, home, shell = parts[:7]
+                uname, _, uid_s, _, gecos, home, shell = parts[:7]
                 uid = int(uid_s)
                 if uid >= 1000 and uname != "nobody" and not shell.endswith("nologin") and not shell.endswith("false"):
                     is_curr = uname.lower() == current
+                    shown = gecos.split(",")[0].strip() if gecos else ""
                     users.append({
                         "username": uname,
+                        "display_name": shown or uname,
                         "is_admin": uname in admin_members,
                         "is_current": is_curr,
                         "profile_exists": Path(home).is_dir(),
@@ -1347,9 +1397,20 @@ $result | ConvertTo-Json -Compress
                 if uid >= 501 and not uname.startswith("_") and uname != "nobody":
                     rc_h, out_h, _ = run_quick(["dscl", ".", "-read", f"/Users/{uname}", "NFSHomeDirectory"])
                     home = out_h.split()[-1] if rc_h == 0 and out_h else f"/Users/{uname}"
+                    rc_rn, out_rn, _ = run_quick(["dscl", ".", "-read", f"/Users/{uname}", "RealName"])
+                    shown = uname
+                    if rc_rn == 0 and out_rn:
+                        rn_lines = [l.strip() for l in out_rn.splitlines() if l.strip()]
+                        if len(rn_lines) >= 2:
+                            shown = rn_lines[1]
+                        elif rn_lines and ":" in rn_lines[0]:
+                            cand = rn_lines[0].split(":", 1)[1].strip()
+                            if cand:
+                                shown = cand
                     is_curr = uname.lower() == current
                     users.append({
                         "username": uname,
+                        "display_name": shown or uname,
                         "is_admin": uname in admin_members,
                         "is_current": is_curr,
                         "profile_exists": Path(home).is_dir(),
@@ -1361,29 +1422,92 @@ $result | ConvertTo-Json -Compress
     return users
 
 
-def create_user_now(username: str, password: str) -> tuple[bool, str]:
+def create_user_now(username: str, password: str, display_name: str = "") -> tuple[bool, str]:
     username = username.strip()
+    display_name = display_name.strip()
     if not username or not password:
         return False, "Username and password are required."
     if OS_KEY == "windows":
         if not re.match(r"^[A-Za-z0-9._-]{1,20}$", username):
             return False, "Windows usernames must be 1–20 alphanumeric/._- characters."
         script = REPO_ROOT / "win" / "admin_manage_user.bat"
-        env = os.environ.copy()
-        rc, out, err = run_quick(["cmd", "/c", str(script), "create", username, password], timeout=180, env=env)
+        rc, out, err = run_quick(["cmd", "/c", str(script), "create", username, password], timeout=180)
+        if rc == 0 and display_name and display_name != username:
+            set_user_display_name(username, display_name)
         return rc == 0, (out + "\n" + err).strip()
     elif OS_KEY == "linux":
         if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", username):
             return False, "Linux usernames must match ^[a-z_][a-z0-9_-]{0,31}$."
         script = REPO_ROOT / "lin" / "admin_manage_user.sh"
         rc, out, err = run_quick(["bash", str(script), "create", username, password], timeout=60)
+        if rc == 0 and display_name and display_name != username:
+            set_user_display_name(username, display_name)
         return rc == 0, (out + "\n" + err).strip()
     else:
         if not re.match(r"^[a-z_][a-z0-9_-]{0,31}$", username):
             return False, "macOS usernames must match ^[a-z_][a-z0-9_-]{0,31}$."
         script = REPO_ROOT / "mac" / "admin_manage_user.sh"
         rc, out, err = run_quick(["bash", str(script), "create", username, password], timeout=60)
+        if rc == 0 and display_name and display_name != username:
+            set_user_display_name(username, display_name)
         return rc == 0, (out + "\n" + err).strip()
+
+
+def set_user_display_name(username: str, display_name: str) -> tuple[bool, str]:
+    username = username.strip()
+    display_name = display_name.strip()
+    if not username or not display_name:
+        return False, "Username and shown name are required."
+    if any(c in display_name for c in ("\n", "\r", ":", "\x00")):
+        return False, "Display name contains disallowed characters."
+    if OS_KEY == "windows":
+        env = os.environ.copy()
+        env["CROSSOS_U"] = username
+        env["CROSSOS_DN"] = display_name
+        rc, out, err = run_quick(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+             "Set-LocalUser -Name $env:CROSSOS_U -FullName $env:CROSSOS_DN -ErrorAction Stop"],
+            timeout=15, env=env,
+        )
+        return rc == 0, (out or err or f"Updated shown name for '{username}' to '{display_name}'.")
+    elif OS_KEY == "linux":
+        rc, out, err = run_quick(["usermod", "-c", display_name, username], timeout=15)
+        return rc == 0, (out or err or f"Updated shown name for '{username}' to '{display_name}'.")
+    else:
+        rc, out, err = run_quick(["sudo", "dscl", ".", "-create", f"/Users/{username}", "RealName", display_name], timeout=15)
+        return rc == 0, (out or err or f"Updated shown name for '{username}' to '{display_name}'.")
+
+
+def set_user_password(username: str, password: str) -> tuple[bool, str]:
+    username = username.strip()
+    if not username or not password:
+        return False, "Username and new password are required."
+    if OS_KEY == "windows":
+        env = os.environ.copy()
+        env["CROSSOS_U"] = username
+        env["CROSSOS_P"] = password
+        rc, out, err = run_quick(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+             "$s = ConvertTo-SecureString $env:CROSSOS_P -AsPlainText -Force; Set-LocalUser -Name $env:CROSSOS_U -Password $s -ErrorAction Stop"],
+            timeout=20, env=env,
+        )
+        return rc == 0, ("Password updated successfully." if rc == 0 else (err or out or "Failed to update password."))
+    elif OS_KEY == "linux":
+        try:
+            p = subprocess.run(
+                ["chpasswd"],
+                input=f"{username}:{password}\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=15,
+            )
+            return p.returncode == 0, ("Password updated successfully." if p.returncode == 0 else (p.stderr.strip() or "Failed to update password."))
+        except Exception as exc:
+            return False, str(exc)
+    else:
+        rc, out, err = run_quick(["sudo", "dscl", ".", "-passwd", f"/Users/{username}", password], timeout=20)
+        return rc == 0, ("Password updated successfully." if rc == 0 else (err or out or "Failed to update password."))
 
 
 def delete_user_now(username: str) -> tuple[bool, str]:
@@ -1402,6 +1526,44 @@ def delete_user_now(username: str) -> tuple[bool, str]:
         script = REPO_ROOT / "mac" / "admin_manage_user.sh"
         rc, out, err = run_quick(["bash", str(script), "delete", username], timeout=60)
         return rc == 0, (out + "\n" + err).strip()
+
+
+def apply_wallpaper_immediately(username: str, wallpaper_path: str, users: list[dict]) -> tuple[bool, str]:
+    """Apply (or stage for first login on Windows) a wallpaper image for a single user immediately."""
+    wallpaper_path = wallpaper_path.strip()
+    if not wallpaper_path or not os.path.isfile(wallpaper_path):
+        return False, f"Wallpaper image file not found: {wallpaper_path}"
+    uinfo = next((u for u in users if u["username"] == username), None)
+    if not uinfo:
+        return False, f"User '{username}' not found."
+    temp_runner = JobRunner()
+    if OS_KEY == "windows":
+        rc = temp_runner._execute_win_user_tasks(
+            {
+                "username": username,
+                "tasks": [],
+                "tweak_overrides": {},
+                "wallpaper_path": wallpaper_path,
+                "is_current": bool(uinfo.get("is_current")),
+                "profile_exists": bool(uinfo.get("profile_exists")),
+                "home": uinfo.get("home") or "",
+                "sid": uinfo.get("sid") or "",
+            },
+            "instant_wp",
+        )
+        msg = "Wallpaper applied." if uinfo.get("is_current") else "Wallpaper staged (will apply on user's next login)."
+        return rc == 0, msg if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper.")
+    if OS_KEY == "linux":
+        rc = temp_runner._execute_step({
+            "id": "instant_wp",
+            "_exec": {"type": "lin_user_wallpaper", "username": username, "home": uinfo.get("home") or f"/home/{username}", "wallpaper_path": wallpaper_path},
+        })
+        return rc == 0, ("Wallpaper applied." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper."))
+    rc = temp_runner._execute_step({
+        "id": "instant_wp",
+        "_exec": {"type": "mac_user_wallpaper", "username": username, "home": uinfo.get("home") or f"/Users/{username}", "wallpaper_path": wallpaper_path},
+    })
+    return rc == 0, ("Wallpaper applied." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper."))
 
 
 # ---------------------------------------------------------------------------
@@ -1453,9 +1615,10 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
     """Turn UI selections into a deterministic ordered list of executable steps."""
     selected_ids = set(payload.get("selected_ids") or [])
     snap_opts = payload.get("snap_cleanup") or {}
+    system_tweaks = payload.get("system_tweaks") or {}
+    apply_system_tweaks = bool(payload.get("apply_system_tweaks", False))
     user_configs = payload.get("user_configs") or {}
 
-    catalog_map = {item["id"]: item for item in catalog_items}
     steps: list[dict] = []
 
     # 1. Linux Snap Cleanup (runs BEFORE other installs so Ubuntu starts clean & snap-free!)
@@ -1497,7 +1660,20 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             "_exec": {"type": "lin_snap_purge", "delete_user_data": bool(snap_opts.get("delete_user_data", True))},
         })
 
-    # 2. System Settings -> Base Dev -> IDE -> Day-to-Day (ordered cleanly)
+    # 2. System-Wide OS Tweaks (applied globally, then overridden per-user below where configured)
+    if apply_system_tweaks and isinstance(system_tweaks, dict) and system_tweaks:
+        summary_pairs = ", ".join(f"{k}={'ON' if v else 'OFF'}" for k, v in system_tweaks.items())
+        steps.append({
+            "id": "apply_system_tweaks",
+            "title": "Apply System-Wide OS Tweaks (All Users Default)",
+            "category": "system_settings",
+            "target": "System (All Users)",
+            "mode": "Immediate",
+            "command_preview": f"System-wide OS tweaks: {summary_pairs}",
+            "_exec": {"type": "apply_system_tweaks", "tweaks": dict(system_tweaks)},
+        })
+
+    # 3. System Settings -> Base Dev -> IDE -> Day-to-Day (ordered cleanly)
     category_order = ["system_settings", "base_dev", "ide", "day_to_day"]
     for cat in category_order:
         for item in catalog_items:
@@ -1513,28 +1689,35 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "_exec": item["_exec"],
                 })
 
-    # 3. Per-User Scripts & Settings
+    # 4. Per-User Scripts, Wallpaper & Per-User Tweak Overrides
     user_map = {u["username"]: u for u in users}
     for uname, cfg in user_configs.items():
         if uname not in user_map:
             continue
         uinfo = user_map[uname]
-        tasks = cfg.get("tasks") or []
+        tasks = list(cfg.get("tasks") or [])
         wallpaper_path = (cfg.get("wallpaper_path") or "").strip()
-        if not tasks:
+        raw_overrides = cfg.get("tweak_overrides") or {}
+        active_overrides = {k: v for k, v in raw_overrides.items() if v in ("enable", "disable")}
+
+        if not tasks and not wallpaper_path and not active_overrides:
             continue
 
         if OS_KEY == "windows":
             mode = "Immediate" if uinfo.get("is_current") else "First Login"
-            task_labels = ", ".join(tasks)
+            parts = list(tasks)
+            if wallpaper_path:
+                parts.append("wallpaper")
+            if active_overrides:
+                parts.append(f"{len(active_overrides)} tweak override(s)")
             steps.append({
                 "id": f"user_win_{uname}",
-                "title": f"Configure User '{uname}' ({task_labels})",
+                "title": f"Configure User '{uname}' ({', '.join(parts)})",
                 "category": "users",
                 "target": f"User: {uname}",
                 "mode": mode,
                 "command_preview": (
-                    f"Run selected tasks now for active user '{uname}'"
+                    f"Run tasks/overrides/wallpaper now for active user '{uname}'"
                     if mode == "Immediate"
                     else f"Stage C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}.bat + RunOnce hook for '{uname}'"
                 ),
@@ -1542,6 +1725,8 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "type": "win_user_tasks",
                     "username": uname,
                     "tasks": tasks,
+                    "tweak_overrides": active_overrides,
+                    "wallpaper_path": wallpaper_path,
                     "is_current": bool(uinfo.get("is_current")),
                     "profile_exists": bool(uinfo.get("profile_exists")),
                     "home": uinfo.get("home") or "",
@@ -1549,9 +1734,8 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                 },
             })
         elif OS_KEY == "linux":
+            home = uinfo.get("home") or f"/home/{uname}"
             for tid in tasks:
-                if tid == "lin_kde_wallpaper" and not wallpaper_path:
-                    continue
                 steps.append({
                     "id": f"user_lin_{uname}_{tid}",
                     "title": f"User '{uname}': {tid}",
@@ -1559,15 +1743,31 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
-                    "_exec": {
-                        "type": "lin_user_task",
-                        "username": uname,
-                        "home": uinfo.get("home") or f"/home/{uname}",
-                        "task": tid,
-                        "wallpaper_path": wallpaper_path,
-                    },
+                    "_exec": {"type": "lin_user_task", "username": uname, "home": home, "task": tid},
+                })
+            if wallpaper_path:
+                steps.append({
+                    "id": f"user_lin_{uname}_wallpaper",
+                    "title": f"User '{uname}': Set Wallpaper ({Path(wallpaper_path).name})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Set KDE/GNOME wallpaper for {uname} -> {wallpaper_path}",
+                    "_exec": {"type": "lin_user_wallpaper", "username": uname, "home": home, "wallpaper_path": wallpaper_path},
+                })
+            if active_overrides:
+                ov_str = ", ".join(f"{k}={v}" for k, v in active_overrides.items())
+                steps.append({
+                    "id": f"user_lin_{uname}_overrides",
+                    "title": f"User '{uname}': OS Tweak Overrides ({ov_str})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Apply per-user overrides for {uname}: {ov_str}",
+                    "_exec": {"type": "lin_user_overrides", "username": uname, "home": home, "overrides": active_overrides},
                 })
         elif OS_KEY == "macos":
+            home = uinfo.get("home") or f"/Users/{uname}"
             for tid in tasks:
                 steps.append({
                     "id": f"user_mac_{uname}_{tid}",
@@ -1576,12 +1776,28 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
-                    "_exec": {
-                        "type": "mac_user_task",
-                        "username": uname,
-                        "home": uinfo.get("home") or f"/Users/{uname}",
-                        "task": tid,
-                    },
+                    "_exec": {"type": "mac_user_task", "username": uname, "home": home, "task": tid},
+                })
+            if wallpaper_path:
+                steps.append({
+                    "id": f"user_mac_{uname}_wallpaper",
+                    "title": f"User '{uname}': Set Wallpaper ({Path(wallpaper_path).name})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Copy wallpaper to {home}/Pictures and set macOS desktop picture for {uname}",
+                    "_exec": {"type": "mac_user_wallpaper", "username": uname, "home": home, "wallpaper_path": wallpaper_path},
+                })
+            if active_overrides:
+                ov_str = ", ".join(f"{k}={v}" for k, v in active_overrides.items())
+                steps.append({
+                    "id": f"user_mac_{uname}_overrides",
+                    "title": f"User '{uname}': OS Tweak Overrides ({ov_str})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Apply per-user defaults overrides for {uname}: {ov_str}",
+                    "_exec": {"type": "mac_user_overrides", "username": uname, "home": home, "overrides": active_overrides},
                 })
 
     return steps
@@ -2046,32 +2262,84 @@ echo "Snap completely removed and blocked."
 """
             return self._run_subprocess(["bash", "-c", cmd], sid)
 
+        if stype == "apply_system_tweaks":
+            return self._execute_system_tweaks(spec.get("tweaks") or {}, sid)
+
         if stype == "lin_user_task":
             uname = spec["username"]
-            home = spec["home"]
             task = spec["task"]
             if task == "user_dev_install":
                 script = str(REPO_ROOT / "lin" / "user_dev_install.sh")
                 return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
-            if task == "lin_kde_grid_switcher":
-                cmd = f"""
+            return 0
+
+        if stype == "lin_user_wallpaper":
+            uname = spec["username"]
+            home = spec["home"]
+            wpath = spec["wallpaper_path"]
+            if not os.path.isfile(wpath):
+                self.log(f"Error: Wallpaper file not found: {wpath}", sid)
+                return 1
+            if shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5"):
+                script = str(REPO_ROOT / "lin" / "settings" / "adminset_user_wallpaper.sh")
+                return self._run_subprocess(["bash", script, uname, wpath], sid)
+            # GNOME fallback
+            cmd = f"""
+set -e
+WDIR="{home}/.local/share/wallpapers"
+mkdir -p "$WDIR"
+EXT="${{CROSSOS_WP##*.}}"
+DEST="$WDIR/crossos_wallpaper.$EXT"
+cp -f "$CROSSOS_WP" "$DEST"
+chown -R "{uname}:{uname}" "$WDIR"
+if command -v gsettings >/dev/null 2>&1; then
+    sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.background picture-uri "file://$DEST" 2>/dev/null || true
+    sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.background picture-uri-dark "file://$DEST" 2>/dev/null || true
+fi
+echo "Wallpaper copied and set for {uname}: $DEST"
+"""
+            return self._run_subprocess(["bash", "-c", cmd], sid, env={"CROSSOS_WP": wpath})
+
+        if stype == "lin_user_overrides":
+            uname = spec["username"]
+            home = spec["home"]
+            overrides = spec.get("overrides") or {}
+            rc = 0
+            for tid, mode in overrides.items():
+                enabled = (mode == "enable")
+                if tid == "lin_win_switcher":
+                    layout = "thumbnail_grid" if enabled else "sidebar"
+                    cmd = f"""
 KWC=$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)
 if [ -n "$KWC" ]; then
     sudo -H -u "{uname}" mkdir -p "{home}/.config"
-    sudo -H -u "{uname}" "$KWC" --file "{home}/.config/kwinrc" --group TabBox --key LayoutName "thumbnail_grid"
-    echo "Set KDE thumbnail_grid task switcher for {uname}."
-else
-    echo "kwriteconfig not found; skipping."
+    sudo -H -u "{uname}" "$KWC" --file "{home}/.config/kwinrc" --group TabBox --key LayoutName "{layout}"
 fi
+if command -v gsettings >/dev/null 2>&1; then
+    if [ "{'1' if enabled else '0'}" = "1" ]; then
+        sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.wm.keybindings switch-windows "['<Alt>Tab']" 2>/dev/null || true
+        sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.wm.keybindings switch-windows-backward "['<Shift><Alt>Tab']" 2>/dev/null || true
+        sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.wm.keybindings switch-applications "['<Super>Tab']" 2>/dev/null || true
+    else
+        sudo -H -u "{uname}" dbus-launch gsettings reset org.gnome.desktop.wm.keybindings switch-windows 2>/dev/null || true
+        sudo -H -u "{uname}" dbus-launch gsettings reset org.gnome.desktop.wm.keybindings switch-windows-backward 2>/dev/null || true
+        sudo -H -u "{uname}" dbus-launch gsettings reset org.gnome.desktop.wm.keybindings switch-applications 2>/dev/null || true
+    fi
+fi
+echo "Applied lin_win_switcher={mode} for {uname}"
 """
-                return self._run_subprocess(["bash", "-c", cmd], sid)
-            if task == "lin_kde_autohide":
-                script = str(REPO_ROOT / "lin" / "settings" / "user_autohide_taskbat.sh")
-                return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
-            if task == "lin_kde_wallpaper":
-                script = str(REPO_ROOT / "lin" / "settings" / "adminset_user_wallpaper.sh")
-                return self._run_subprocess(["bash", script, uname, spec["wallpaper_path"]], sid)
-            return 0
+                    rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+                elif tid == "lin_kde_autohide":
+                    hiding = "autohide" if enabled else "none"
+                    cmd = f"""
+QDB=$(command -v qdbus6 || command -v qdbus || true)
+if [ -n "$QDB" ]; then
+    sudo -H -u "{uname}" "$QDB" org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript 'var p = panels()[0]; if (p) p.hiding = "{hiding}";' 2>/dev/null || true
+fi
+echo "Applied lin_kde_autohide={mode} for {uname}"
+"""
+                    rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+            return rc
 
         if stype == "mac_user_task":
             uname = spec["username"]
@@ -2079,13 +2347,44 @@ fi
             if task == "user_dev_install":
                 script = str(REPO_ROOT / "mac" / "user_dev_install.sh")
                 return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
-            if task == "mac_user_scroll":
-                return self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "com.apple.swipescrolldirection", "-bool", "false"], sid)
-            if task == "mac_user_menubar":
-                rc1 = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "_HIHideMenuBar", "-bool", "true"], sid)
-                rc2 = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleMenuBarVisibleInFullscreen", "-bool", "false"], sid)
-                return rc1 or rc2
             return 0
+
+        if stype == "mac_user_wallpaper":
+            uname = spec["username"]
+            home = spec["home"]
+            wpath = spec["wallpaper_path"]
+            if not os.path.isfile(wpath):
+                self.log(f"Error: Wallpaper file not found: {wpath}", sid)
+                return 1
+            cmd = f"""
+set -e
+PDIR="{home}/Pictures"
+sudo mkdir -p "$PDIR"
+EXT="${{CROSSOS_WP##*.}}"
+DEST="$PDIR/crossos_wallpaper.$EXT"
+sudo cp -f "$CROSSOS_WP" "$DEST"
+sudo chown "{uname}:staff" "$DEST" 2>/dev/null || sudo chown "{uname}" "$DEST"
+sudo chmod 0644 "$DEST"
+sudo -H -u "{uname}" osascript -e "tell application \\"System Events\\" to tell every desktop to set picture to POSIX file \\"$DEST\\"" 2>/dev/null || true
+echo "Wallpaper saved and applied for {uname}: $DEST"
+"""
+            return self._run_subprocess(["bash", "-c", cmd], sid, env={"CROSSOS_WP": wpath})
+
+        if stype == "mac_user_overrides":
+            uname = spec["username"]
+            overrides = spec.get("overrides") or {}
+            rc = 0
+            for tid, mode in overrides.items():
+                enabled = (mode == "enable")
+                if tid == "mac_scroll_windows":
+                    val = "false" if enabled else "true"
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "com.apple.swipescrolldirection", "-bool", val], sid) or rc
+                elif tid == "mac_autohide_menubar":
+                    hide_v = "true" if enabled else "false"
+                    fs_v = "false" if enabled else "true"
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "_HIHideMenuBar", "-bool", hide_v], sid) or rc
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleMenuBarVisibleInFullscreen", "-bool", fs_v], sid) or rc
+            return rc
 
         if stype == "win_user_tasks":
             return self._execute_win_user_tasks(spec, sid)
@@ -2093,16 +2392,137 @@ fi
         self.log(f"Unknown execution type: {stype}", sid)
         return 1
 
+    def _win_tweak_reg_commands(self, root_key: str, tweaks: dict) -> list[str]:
+        """Generate Windows registry commands for Explorer & OS tweaks against a given hive root (e.g. HKCU or HKU\\TempHive)."""
+        cmds: list[str] = []
+        adv = f"{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"
+        sizer = f"{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Modules\\GlobalSettings\\Sizer"
+
+        if "win_explorer_nav_pane" in tweaks:
+            on = bool(tweaks["win_explorer_nav_pane"])
+            cmds.append(f'reg add "{adv}" /v "NavPaneShowAllFolders" /t REG_DWORD /d {1 if on else 0} /f >nul')
+            # PageSpaceControlSizer byte 4 controls Navigation Pane visible (01) vs hidden (00)
+            hex_val = "300100000100000000000000DE060000" if on else "300100000000000000000000DE060000"
+            cmds.append(f'reg add "{sizer}" /v "PageSpaceControlSizer" /t REG_BINARY /d {hex_val} /f >nul')
+        if "win_explorer_expand_folder" in tweaks:
+            on = bool(tweaks["win_explorer_expand_folder"])
+            cmds.append(f'reg add "{adv}" /v "NavPaneExpandToCurrentFolder" /t REG_DWORD /d {1 if on else 0} /f >nul')
+        if "win_show_file_ext" in tweaks:
+            on = bool(tweaks["win_show_file_ext"])
+            cmds.append(f'reg add "{adv}" /v "HideFileExt" /t REG_DWORD /d {0 if on else 1} /f >nul')
+        if "win_show_hidden_files" in tweaks:
+            on = bool(tweaks["win_show_hidden_files"])
+            cmds.append(f'reg add "{adv}" /v "Hidden" /t REG_DWORD /d {1 if on else 2} /f >nul')
+        return cmds
+
+    def _execute_system_tweaks(self, tweaks: dict, sid: str) -> int:
+        if OS_KEY == "windows":
+            # Apply to current user HKCU, Default User NTUSER.DAT (future users), and all existing local user profiles
+            reg_json = json.dumps(tweaks)
+            ps = r"""
+$tweaks = $env:CROSSOS_TWEAKS | ConvertFrom-Json
+function Apply-TweaksToRoot([string]$root) {
+    $adv = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+    $sizer = "$root\Software\Microsoft\Windows\CurrentVersion\Explorer\Modules\GlobalSettings\Sizer"
+    if ($null -ne $tweaks.win_explorer_nav_pane) {
+        $on = [bool]$tweaks.win_explorer_nav_pane
+        reg add $adv /v "NavPaneShowAllFolders" /t REG_DWORD /d $(if ($on) { 1 } else { 0 }) /f | Out-Null
+        $hex = if ($on) { "300100000100000000000000DE060000" } else { "300100000000000000000000DE060000" }
+        reg add $sizer /v "PageSpaceControlSizer" /t REG_BINARY /d $hex /f | Out-Null
+    }
+    if ($null -ne $tweaks.win_explorer_expand_folder) {
+        $on = [bool]$tweaks.win_explorer_expand_folder
+        reg add $adv /v "NavPaneExpandToCurrentFolder" /t REG_DWORD /d $(if ($on) { 1 } else { 0 }) /f | Out-Null
+    }
+    if ($null -ne $tweaks.win_show_file_ext) {
+        $on = [bool]$tweaks.win_show_file_ext
+        reg add $adv /v "HideFileExt" /t REG_DWORD /d $(if ($on) { 0 } else { 1 }) /f | Out-Null
+    }
+    if ($null -ne $tweaks.win_show_hidden_files) {
+        $on = [bool]$tweaks.win_show_hidden_files
+        reg add $adv /v "Hidden" /t REG_DWORD /d $(if ($on) { 1 } else { 2 }) /f | Out-Null
+    }
+}
+
+Write-Host "Applying Windows OS tweaks to current user..."
+Apply-TweaksToRoot "HKCU"
+
+Write-Host "Applying Windows OS tweaks to Default User profile (all future accounts)..."
+reg load HKU\CrossOSDefaultUser "C:\Users\Default\NTUSER.DAT" 2>$null
+if ($LASTEXITCODE -eq 0) {
+    Apply-TweaksToRoot "HKU\CrossOSDefaultUser"
+    reg unload HKU\CrossOSDefaultUser 2>$null | Out-Null
+}
+
+Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special -and $_.LocalPath -and (Test-Path (Join-Path $_.LocalPath "NTUSER.DAT")) } | ForEach-Object {
+    $sid = $_.SID
+    $dat = Join-Path $_.LocalPath "NTUSER.DAT"
+    if (Test-Path ("Registry::HKEY_USERS\" + $sid)) {
+        Write-Host ("Applying tweaks to active user hive: " + $_.LocalPath)
+        Apply-TweaksToRoot ("HKU\" + $sid)
+    } else {
+        reg load HKU\CrossOSTempUser "$dat" 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host ("Applying tweaks to existing user profile: " + $_.LocalPath)
+            Apply-TweaksToRoot "HKU\CrossOSTempUser"
+            reg unload HKU\CrossOSTempUser 2>$null | Out-Null
+        }
+    }
+}
+Write-Host "System-wide Windows Explorer & OS tweaks applied."
+"""
+            return self._run_subprocess(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                sid,
+                env={"CROSSOS_TWEAKS": reg_json},
+            )
+
+        if OS_KEY == "linux":
+            rc = 0
+            if "lin_win_switcher" in tweaks:
+                if tweaks["lin_win_switcher"]:
+                    script = str(REPO_ROOT / "lin" / "settings" / "admin_set_windows_taskswitcher.sh")
+                    rc = self._run_subprocess(["bash", script], sid) or rc
+                else:
+                    cmd = """
+rm -f /etc/dconf/db/local.d/00-windows-alt-tab
+command -v dconf >/dev/null 2>&1 && dconf update || true
+echo "Disabled system-wide GNOME Windows-style Alt+Tab override."
+"""
+                    rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+            return rc
+
+        if OS_KEY == "macos":
+            rc = 0
+            if "mac_scroll_windows" in tweaks:
+                if tweaks["mac_scroll_windows"]:
+                    script = str(REPO_ROOT / "mac" / "settings" / "admin_mouse_scroll_windows.sh")
+                    rc = self._run_subprocess(["bash", script], sid) or rc
+                else:
+                    rc = self._run_subprocess(["sudo", "defaults", "write", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection", "-bool", "true"], sid) or rc
+            if "mac_autohide_menubar" in tweaks:
+                if tweaks["mac_autohide_menubar"]:
+                    script = str(REPO_ROOT / "mac" / "settings" / "admin_autohide_menubar.sh")
+                    rc = self._run_subprocess(["bash", script], sid) or rc
+                else:
+                    rc = self._run_subprocess(["sudo", "defaults", "write", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar", "-bool", "false"], sid) or rc
+            return rc
+        return 0
+
     def _execute_win_user_tasks(self, spec: dict, sid: str) -> int:
         uname = spec["username"]
-        tasks = spec["tasks"]
+        tasks = spec.get("tasks") or []
+        tweak_overrides = spec.get("tweak_overrides") or {}
+        wallpaper_path = (spec.get("wallpaper_path") or "").strip()
         is_current = spec["is_current"]
 
-        # Stage reusable scripts in C:\ProgramData\crossos_setup so standard users can execute them
+        # Stage reusable scripts & wallpapers in C:\ProgramData\crossos_setup so standard users can read/execute them
         stage_dir = Path(r"C:\ProgramData\crossos_setup")
         tasks_dir = stage_dir / "user_tasks"
+        wp_dir = stage_dir / "wallpapers"
         stage_dir.mkdir(parents=True, exist_ok=True)
         tasks_dir.mkdir(parents=True, exist_ok=True)
+        wp_dir.mkdir(parents=True, exist_ok=True)
 
         for src, dst_name in (
             (REPO_ROOT / "win" / "user_dev_install.bat", "user_dev_install.bat"),
@@ -2111,12 +2531,32 @@ fi
             if src.exists():
                 shutil.copy2(src, stage_dir / dst_name)
 
+        staged_wp = ""
+        if wallpaper_path and os.path.isfile(wallpaper_path):
+            ext = Path(wallpaper_path).suffix or ".jpg"
+            dst_wp = wp_dir / f"{uname}{ext}"
+            shutil.copy2(wallpaper_path, dst_wp)
+            staged_wp = str(dst_wp)
+            self.log(f"Staged wallpaper for '{uname}' at {staged_wp}", sid)
+        elif wallpaper_path:
+            self.log(f"Warning: Wallpaper file not found: {wallpaper_path}", sid)
+
         self._run_subprocess(["icacls", str(stage_dir), "/grant", "*S-1-5-32-545:(OI)(CI)(RX)"], sid)
 
         # Build the per-user batch script
-        lines = ["@echo off", f"echo Running CrossOS per-user tasks for %USERNAME%..."]
-        if "win_show_extensions" in tasks:
-            lines.append('reg add "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" /v "HideFileExt" /t REG_DWORD /d 0 /f')
+        lines = ["@echo off", "echo Running CrossOS per-user tasks for %USERNAME%..."]
+
+        # Per-user Explorer/OS tweak overrides
+        if tweak_overrides:
+            bool_map = {k: (v == "enable") for k, v in tweak_overrides.items() if v in ("enable", "disable")}
+            lines.extend(self._win_tweak_reg_commands("HKEY_CURRENT_USER", bool_map))
+
+        # Per-user wallpaper
+        if staged_wp:
+            lines.append(f'reg add "HKEY_CURRENT_USER\\Control Panel\\Desktop" /v "Wallpaper" /t REG_SZ /d "{staged_wp}" /f >nul')
+            lines.append(f'reg add "HKEY_CURRENT_USER\\Control Panel\\Desktop" /v "WallpaperStyle" /t REG_SZ /d "10" /f >nul')
+            lines.append(f'powershell -NoProfile -Command "Add-Type -TypeDefinition \'using System.Runtime.InteropServices; public class Wp {{ [DllImport(\\"user32.dll\\", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni); }}\'; [Wp]::SystemParametersInfo(20, 0, \'{staged_wp}\', 3)" >nul 2>&1')
+
         if "win_user_debloat" in tasks:
             lines.append(r'if exist "C:\ProgramData\crossos_setup\winuser_account_debloat.bat" call "C:\ProgramData\crossos_setup\winuser_account_debloat.bat"')
         if "user_dev_install" in tasks:
@@ -2312,6 +2752,7 @@ class CrossOSState:
         self.snaps: dict = {}
         self.users: list[dict] = []
         self.user_tasks: list[dict] = []
+        self.os_tweaks: list[dict] = []
         self._scan_lock = threading.Lock()
         self.rescan()
 
@@ -2323,6 +2764,7 @@ class CrossOSState:
             self.snaps = inspect_snaps()
             self.users = list_local_users()
             self.user_tasks = get_user_tasks_catalog(self.sys_info)
+            self.os_tweaks = get_os_tweaks_catalog(self.sys_info, scanner)
             return self.public_snapshot()
 
     def public_snapshot(self) -> dict:
@@ -2332,6 +2774,7 @@ class CrossOSState:
             "snaps": self.snaps,
             "users": self.users,
             "user_tasks": self.user_tasks,
+            "os_tweaks": self.os_tweaks,
             "job": self.runner.get_state(),
             "saved_logs": list_saved_logs(),
             "logs_dir": str(LOGS_DIR),
@@ -2554,9 +2997,33 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/users/create":
-                ok, msg = create_user_now(body.get("username", ""), body.get("password", ""))
+                ok, msg = create_user_now(
+                    body.get("username", ""),
+                    body.get("password", ""),
+                    body.get("display_name", ""),
+                )
                 state.users = list_local_users()
                 self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                return
+
+            if route == "/api/users/set-display-name":
+                ok, msg = set_user_display_name(body.get("username", ""), body.get("display_name", ""))
+                state.users = list_local_users()
+                self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                return
+
+            if route == "/api/users/set-password":
+                ok, msg = set_user_password(body.get("username", ""), body.get("password", ""))
+                self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+                return
+
+            if route == "/api/users/set-wallpaper":
+                ok, msg = apply_wallpaper_immediately(
+                    body.get("username", ""),
+                    body.get("wallpaper_path", ""),
+                    state.users,
+                )
+                self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
                 return
 
             if route == "/api/users/delete":

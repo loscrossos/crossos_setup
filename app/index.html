@@ -92,6 +92,9 @@
         <!-- Linux Snap Cleanup Panel (hidden on Win/Mac) -->
         <div class="snap-card hidden" id="snapSection"></div>
 
+        <!-- OS-Specific System-Wide Tweaks (Overrideable Per User in Step 2) -->
+        <div class="card tweaks-card hidden" id="systemTweaksSection"></div>
+
         <!-- Dynamic Category Sections -->
         <div id="catalogContainer"></div>
       </section>
@@ -113,6 +116,10 @@
                 <input type="text" id="newUsername" placeholder="e.g. devuser" required />
               </div>
               <div class="field">
+                <label for="newDisplayName">Shown Name (optional)</label>
+                <input type="text" id="newDisplayName" placeholder="e.g. Alex Developer" />
+              </div>
+              <div class="field">
                 <label for="newPassword">Password</label>
                 <input type="password" id="newPassword" placeholder="Enter password" required />
               </div>
@@ -127,10 +134,13 @@
             <div class="form-msg hidden" id="createUserMsg"></div>
           </div>
 
+          <!-- Users present in an imported profile JSON that do not exist on this PC yet -->
+          <div class="card imported-users-card hidden" id="importedUsersSection"></div>
+
           <div class="section-header-row">
             <div>
-              <h2>Local Users &amp; Per-User Scripts</h2>
-              <p class="muted">Select which user-level scripts and settings should run for each account.</p>
+              <h2>Local Users, Accounts &amp; Per-User Overrides</h2>
+              <p class="muted">Manage existing and new users (shown name, password, wallpaper, deletion), choose per-user scripts, and override any system-wide OS tweak for individual accounts.</p>
             </div>
           </div>
 

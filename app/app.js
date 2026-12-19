@@ -24,7 +24,11 @@
       backup_user_data: true,
       delete_user_data: true,
     },
-    userConfigs: {}, // username -> { tasks: [...], wallpaper_path: "" }
+    applySystemTweaks: true,
+    systemTweaks: {}, // tweak_id -> bool
+    userConfigs: {}, // username -> { display_name, tasks: [...], wallpaper_path: "", tweak_overrides: {} }
+    importedMissingUsers: [], // blueprints from imported JSON for accounts not created on this PC yet
+    openUserDrawer: {}, // username -> "rename" | "password" | null
     showCommands: false,
     planSteps: [],
     job: { running: false, steps: [] },
@@ -98,10 +102,20 @@
   const buildPayload = () => ({
     selected_ids: Array.from(appState.selectedIds),
     snap_cleanup: appState.snapCleanup,
+    apply_system_tweaks: appState.applySystemTweaks,
+    system_tweaks: appState.systemTweaks,
     user_configs: appState.userConfigs,
     post_action: appState.postAction,
     power_only_on_success: appState.powerOnlyOnSuccess,
   });
+
+  const initSystemTweaksDefaults = (tweaks) => {
+    for (const tw of tweaks || []) {
+      if (typeof appState.systemTweaks[tw.id] !== "boolean") {
+        appState.systemTweaks[tw.id] = Boolean(tw.default_enabled);
+      }
+    }
+  };
 
   // --- Initialization & Defaults ---
   const applyPreset = (preset, silent = false) => {
@@ -131,6 +145,14 @@
       appState.snapCleanup.enabled = false;
     }
 
+    // Sync system tweaks preset defaults
+    if (appState.data.os_tweaks) {
+      appState.applySystemTweaks = preset !== "none";
+      for (const tw of appState.data.os_tweaks) {
+        appState.systemTweaks[tw.id] = Boolean(tw.default_enabled);
+      }
+    }
+
     renderAll();
     if (!silent) {
       const names = { ai_dev: "AI / Python Dev", desktop: "Day-to-Day Desktop", recommended: "Missing Recommended", none: "Cleared" };
@@ -150,11 +172,21 @@
       if (!appState.userConfigs[u.username]) {
         // Pre-select recommended per-user tasks for non-admin standard users by default
         appState.userConfigs[u.username] = {
+          display_name: u.display_name || u.username,
           tasks: u.is_admin ? [] : [...recTaskIds],
           wallpaper_path: "",
+          tweak_overrides: {},
         };
+      } else {
+        appState.userConfigs[u.username].display_name = u.display_name || u.username;
+        if (!appState.userConfigs[u.username].tweak_overrides) {
+          appState.userConfigs[u.username].tweak_overrides = {};
+        }
       }
     }
+
+    // Remove any imported-missing blueprint whose username now exists
+    appState.importedMissingUsers = (appState.importedMissingUsers || []).filter((bp) => !validNames.has(bp.username));
   };
 
   // --- Renderers ---
@@ -386,9 +418,154 @@
     });
   };
 
+  const renderSystemTweaks = () => {
+    const sec = $("systemTweaksSection");
+    const tweaks = appState.data?.os_tweaks || [];
+    if (!tweaks.length) {
+      sec.classList.add("hidden");
+      return;
+    }
+    sec.classList.remove("hidden");
+
+    const cardsHtml = tweaks
+      .map((tw) => {
+        const val = Boolean(appState.systemTweaks[tw.id]);
+        return `
+          <div class="tweak-item">
+            <div class="tweak-info">
+              <div class="tweak-name">${esc(tw.name)}</div>
+              <div class="tweak-desc">${esc(tw.description)}</div>
+              <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
+                <span class="pill ${tw.current_state ? "pill-green" : "pill-muted"}">Currently: ${tw.current_state ? "On" : "Off"}</span>
+                ${tw.default_enabled ? `<span class="pill pill-accent">Recommended</span>` : ""}
+              </div>
+            </div>
+            <div class="tri-seg">
+              <button type="button" class="tri-btn ${val ? "active" : ""}" data-sys-tweak="${esc(tw.id)}" data-val="enable">On</button>
+              <button type="button" class="tri-btn ${!val ? "active" : ""}" data-sys-tweak="${esc(tw.id)}" data-val="disable">Off</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    sec.innerHTML = `
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h2>OS-Specific Tweaks (System-Wide Defaults)</h2>
+          <p class="muted">Applied system-wide for all existing and future users. Individual users can override any tweak in Step 2, and all settings are included in Export JSON.</p>
+        </div>
+        <label class="toggle-inline" style="font-weight:700; color:var(--text);">
+          <input type="checkbox" id="chkApplySysTweaks" ${appState.applySystemTweaks ? "checked" : ""} />
+          <span>Apply system-wide tweaks</span>
+        </label>
+      </div>
+      <div class="tweaks-grid ${appState.applySystemTweaks ? "" : "hidden"}">${cardsHtml}</div>
+    `;
+
+    $("chkApplySysTweaks")?.addEventListener("change", (e) => {
+      appState.applySystemTweaks = e.target.checked;
+      renderSystemTweaks();
+      updateCounters();
+    });
+
+    sec.querySelectorAll("[data-sys-tweak]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        appState.systemTweaks[btn.dataset.sysTweak] = btn.dataset.val === "enable";
+        renderSystemTweaks();
+        renderUsers();
+      });
+    });
+  };
+
+  const renderImportedMissingUsers = () => {
+    const sec = $("importedUsersSection");
+    const list = appState.importedMissingUsers || [];
+    if (!list.length) {
+      sec.classList.add("hidden");
+      return;
+    }
+    sec.classList.remove("hidden");
+    sec.innerHTML = `
+      <div class="card-header" style="margin-bottom:6px;">
+        <div>
+          <h2>Imported PC Profile — Users Not Yet Created on This Machine</h2>
+          <p class="muted">Passwords are never stored in exported JSON files. Enter a password below to create each account and restore its shown name, scripts, wallpaper, and tweak overrides.</p>
+        </div>
+      </div>
+      ${list
+        .map((bp, idx) => {
+          const ovCount = Object.values(bp.tweak_overrides || {}).filter((v) => v === "enable" || v === "disable").length;
+          return `
+            <div class="imported-user-row">
+              <div>
+                <strong>${esc(bp.display_name || bp.username)}</strong> <span class="muted">(@${esc(bp.username)})</span>
+                <div class="muted" style="font-size:12px;">
+                  ${(bp.tasks || []).length} script(s)${bp.wallpaper_path ? ` · Wallpaper: ${esc(bp.wallpaper_path)}` : ""}${ovCount ? ` · ${ovCount} tweak override(s)` : ""}
+                </div>
+              </div>
+              <div class="imported-user-actions">
+                <input type="password" placeholder="Password for ${esc(bp.username)}" data-imp-pass="${idx}" />
+                <button type="button" class="btn btn-primary btn-sm" data-imp-create="${idx}">Create &amp; Restore</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-imp-dismiss="${idx}">Dismiss</button>
+              </div>
+            </div>`;
+        })
+        .join("")}
+    `;
+
+    sec.querySelectorAll("[data-imp-create]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const idx = Number(btn.dataset.impCreate);
+        const bp = appState.importedMissingUsers[idx];
+        const passInput = sec.querySelector(`[data-imp-pass="${idx}"]`);
+        const password = passInput?.value || "";
+        if (!password) {
+          toast(`Please enter a password for "${bp.username}"`, "err");
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = "Creating…";
+        try {
+          const res = await api("/api/users/create", "POST", {
+            username: bp.username,
+            display_name: bp.display_name || bp.username,
+            password,
+          });
+          appState.data.users = res.users;
+          appState.userConfigs[bp.username] = {
+            display_name: bp.display_name || bp.username,
+            tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
+            wallpaper_path: bp.wallpaper_path || "",
+            tweak_overrides: { ...(bp.tweak_overrides || {}) },
+          };
+          syncUserConfigDefaults(res.users, appState.data.user_tasks || []);
+          renderUsers();
+          updateCounters();
+          toast(`Created and restored settings for "${bp.username}"`);
+        } catch (err) {
+          toast(`Failed to create "${bp.username}": ${err.message}`, "err");
+          btn.disabled = false;
+          btn.textContent = "Create & Restore";
+        }
+      });
+    });
+
+    sec.querySelectorAll("[data-imp-dismiss]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const idx = Number(btn.dataset.impDismiss);
+        appState.importedMissingUsers.splice(idx, 1);
+        renderImportedMissingUsers();
+      });
+    });
+  };
+
   const renderUsers = () => {
+    renderImportedMissingUsers();
     const users = appState.data.users || [];
     const tasks = appState.data.user_tasks || [];
+    const osTweaks = appState.data.os_tweaks || [];
+    const osKey = appState.data.system?.os || "linux";
+    const wpPlaceholder = osKey === "windows" ? "C:\\shared\\wallpaper.jpg" : (osKey === "macos" ? "/Users/Shared/wallpaper.jpg" : "/shared/wallpaper.jpg");
     const container = $("usersContainer");
 
     if (!users.length) {
@@ -398,71 +575,235 @@
 
     container.innerHTML = users
       .map((u) => {
-        const cfg = appState.userConfigs[u.username] || { tasks: [], wallpaper_path: "" };
+        const cfg = appState.userConfigs[u.username] || { display_name: u.display_name || u.username, tasks: [], wallpaper_path: "", tweak_overrides: {} };
+        const drawer = appState.openUserDrawer[u.username] || null;
+        const shownName = u.display_name || u.username;
+
         const tasksHtml = tasks
           .map((t) => {
-            const checked = cfg.tasks.includes(t.id);
+            const checked = (cfg.tasks || []).includes(t.id);
             return `
-              <div>
-                <label class="user-task-row">
-                  <input type="checkbox" data-user="${esc(u.username)}" data-task="${esc(t.id)}" ${checked ? "checked" : ""} />
-                  <div>
-                    <div style="font-weight:600;">${esc(t.name)}</div>
-                    <div class="muted" style="font-size:12px;">${esc(t.description)}</div>
-                  </div>
-                </label>
-                ${
-                  t.requires_value && checked
-                    ? `<input type="text" class="wallpaper-input" data-wallpaper-user="${esc(u.username)}" placeholder="${esc(t.placeholder || "")}" value="${esc(cfg.wallpaper_path || "")}" />`
-                    : ""
-                }
+              <label class="user-task-row">
+                <input type="checkbox" data-user="${esc(u.username)}" data-task="${esc(t.id)}" ${checked ? "checked" : ""} />
+                <div>
+                  <div style="font-weight:600;">${esc(t.name)}</div>
+                  <div class="muted" style="font-size:12px;">${esc(t.description)}</div>
+                </div>
+              </label>`;
+          })
+          .join("");
+
+        const overridesHtml = osTweaks
+          .filter((tw) => tw.supports_user_override)
+          .map((tw) => {
+            const sysOn = Boolean(appState.systemTweaks[tw.id]);
+            const cur = (cfg.tweak_overrides && cfg.tweak_overrides[tw.id]) || "inherit";
+            return `
+              <div class="override-row">
+                <span>${esc(tw.name)}</span>
+                <div class="tri-seg">
+                  <button type="button" class="tri-btn ${cur === "inherit" ? "active" : ""}" data-ov-user="${esc(u.username)}" data-ov-id="${esc(tw.id)}" data-val="inherit">Inherit (${sysOn ? "On" : "Off"})</button>
+                  <button type="button" class="tri-btn ${cur === "enable" ? "active" : ""}" data-ov-user="${esc(u.username)}" data-ov-id="${esc(tw.id)}" data-val="enable">On</button>
+                  <button type="button" class="tri-btn ${cur === "disable" ? "active" : ""}" data-ov-user="${esc(u.username)}" data-ov-id="${esc(tw.id)}" data-val="disable">Off</button>
+                </div>
               </div>`;
           })
           .join("");
+
+        const drawerHtml =
+          drawer === "rename"
+            ? `<div class="user-inline-drawer">
+                 <input type="text" data-rename-input="${esc(u.username)}" value="${esc(shownName)}" placeholder="Shown name" />
+                 <button type="button" class="btn btn-primary btn-sm" data-rename-save="${esc(u.username)}">Save Name</button>
+                 <button type="button" class="btn btn-ghost btn-sm" data-drawer-close="${esc(u.username)}">Cancel</button>
+               </div>`
+            : drawer === "password"
+            ? `<div class="user-inline-drawer">
+                 <input type="password" data-pw1-input="${esc(u.username)}" placeholder="New password" />
+                 <input type="password" data-pw2-input="${esc(u.username)}" placeholder="Confirm password" />
+                 <button type="button" class="btn btn-primary btn-sm" data-pw-save="${esc(u.username)}">Set Password</button>
+                 <button type="button" class="btn btn-ghost btn-sm" data-drawer-close="${esc(u.username)}">Cancel</button>
+               </div>`
+            : "";
 
         return `
           <div class="user-card">
             <div class="user-card-top">
               <div class="user-identity">
-                <div class="user-avatar">${esc(u.username.charAt(0).toUpperCase())}</div>
+                <div class="user-avatar">${esc(shownName.charAt(0).toUpperCase())}</div>
                 <div>
-                  <div style="font-weight:700; font-size:14.5px;">${esc(u.username)} ${u.is_current ? '<span class="pill pill-accent">Current</span>' : ""}</div>
+                  <div style="font-weight:700; font-size:14.5px;">
+                    ${esc(shownName)}
+                    ${shownName !== u.username ? `<span class="muted" style="font-weight:400;">(@${esc(u.username)})</span>` : ""}
+                    ${u.is_current ? '<span class="pill pill-accent">Current</span>' : ""}
+                  </div>
                   <div style="display:flex; gap:6px; margin-top:3px; flex-wrap:wrap;">
                     <span class="pill ${u.is_admin ? "pill-amber" : "pill-green"}">${u.is_admin ? "Admin" : "Standard User"}</span>
                     <span class="pill pill-muted">${esc(u.execution_mode === "First Login" ? "Runs on First Login" : "Runs Immediately")}</span>
                   </div>
                 </div>
               </div>
-              <button class="btn btn-danger btn-sm" data-delete-user="${esc(u.username)}" ${u.protected ? "disabled title='Protected or active admin account'" : ""}>
-                Delete
-              </button>
+              <div class="user-card-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="rename" data-drawer-user="${esc(u.username)}">Shown Name</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="password" data-drawer-user="${esc(u.username)}">Password</button>
+                <button type="button" class="btn btn-danger btn-sm" data-delete-user="${esc(u.username)}" ${u.protected ? "disabled title='Protected or active admin account'" : ""}>Delete</button>
+              </div>
             </div>
-            <div class="user-tasks-list">${tasksHtml}</div>
+
+            ${drawerHtml}
+
+            <div class="user-sub-section">
+              <div class="user-sub-title">Wallpaper</div>
+              <div class="wallpaper-row">
+                <input type="text" class="wallpaper-input" data-wallpaper-user="${esc(u.username)}" placeholder="${esc(wpPlaceholder)}" value="${esc(cfg.wallpaper_path || "")}" />
+                <button type="button" class="btn btn-ghost btn-sm" data-apply-wp="${esc(u.username)}" title="Apply wallpaper immediately for this user">Apply Now</button>
+              </div>
+            </div>
+
+            <div class="user-sub-section">
+              <div class="user-sub-title">User Setup Scripts</div>
+              <div class="user-tasks-list" style="margin-top:0;">${tasksHtml}</div>
+            </div>
+
+            ${
+              overridesHtml
+                ? `<div class="user-sub-section">
+                     <div class="user-sub-title">OS Tweak Overrides (Default: Inherit System)</div>
+                     <div>${overridesHtml}</div>
+                   </div>`
+                : ""
+            }
           </div>`;
       })
       .join("");
 
+    // Bind inline account management drawers (Rename / Reset Password)
+    container.querySelectorAll("[data-drawer-open]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const u = btn.dataset.drawerUser;
+        const kind = btn.dataset.drawerOpen;
+        appState.openUserDrawer[u] = appState.openUserDrawer[u] === kind ? null : kind;
+        renderUsers();
+      });
+    });
+
+    container.querySelectorAll("[data-drawer-close]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        appState.openUserDrawer[btn.dataset.drawerClose] = null;
+        renderUsers();
+      });
+    });
+
+    container.querySelectorAll("[data-rename-save]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const u = btn.dataset.renameSave;
+        const val = container.querySelector(`[data-rename-input="${CSS.escape(u)}"]`)?.value.trim() || "";
+        if (!val) {
+          toast("Shown name cannot be empty", "err");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          const res = await api("/api/users/set-display-name", "POST", { username: u, display_name: val });
+          appState.data.users = res.users;
+          if (appState.userConfigs[u]) appState.userConfigs[u].display_name = val;
+          appState.openUserDrawer[u] = null;
+          renderUsers();
+          toast(`Updated shown name for "${u}"`);
+        } catch (err) {
+          toast(`Rename failed: ${err.message}`, "err");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-pw-save]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const u = btn.dataset.pwSave;
+        const p1 = container.querySelector(`[data-pw1-input="${CSS.escape(u)}"]`)?.value || "";
+        const p2 = container.querySelector(`[data-pw2-input="${CSS.escape(u)}"]`)?.value || "";
+        if (!p1) {
+          toast("Password cannot be empty", "err");
+          return;
+        }
+        if (p1 !== p2) {
+          toast("Passwords do not match", "err");
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await api("/api/users/set-password", "POST", { username: u, password: p1 });
+          appState.openUserDrawer[u] = null;
+          renderUsers();
+          toast(`Password updated for "${u}"`);
+        } catch (err) {
+          toast(`Password update failed: ${err.message}`, "err");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    // Bind per-user tasks
     container.querySelectorAll('input[type="checkbox"][data-user]').forEach((cb) => {
       cb.addEventListener("change", () => {
         const uname = cb.dataset.user;
         const tid = cb.dataset.task;
-        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { tasks: [], wallpaper_path: "" };
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", tweak_overrides: {} };
         const arr = appState.userConfigs[uname].tasks;
         if (cb.checked && !arr.includes(tid)) arr.push(tid);
         if (!cb.checked) appState.userConfigs[uname].tasks = arr.filter((x) => x !== tid);
+        updateCounters();
+      });
+    });
+
+    // Bind per-user wallpaper path + Apply Now
+    container.querySelectorAll("[data-wallpaper-user]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const uname = inp.dataset.wallpaperUser;
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", tweak_overrides: {} };
+        appState.userConfigs[uname].wallpaper_path = inp.value;
+        updateCounters();
+      });
+    });
+
+    container.querySelectorAll("[data-apply-wp]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.dataset.applyWp;
+        const wpath = (appState.userConfigs[uname]?.wallpaper_path || "").trim();
+        if (!wpath) {
+          toast("Enter a local image file path first", "err");
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = "Applying…";
+        try {
+          const res = await api("/api/users/set-wallpaper", "POST", { username: uname, wallpaper_path: wpath });
+          toast(res.message || `Wallpaper applied for "${uname}"`);
+        } catch (err) {
+          toast(`Wallpaper failed: ${err.message}`, "err");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = "Apply Now";
+        }
+      });
+    });
+
+    // Bind per-user OS tweak overrides
+    container.querySelectorAll("[data-ov-user]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const uname = btn.dataset.ovUser;
+        const ovId = btn.dataset.ovId;
+        const val = btn.dataset.val;
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", tweak_overrides: {} };
+        if (!appState.userConfigs[uname].tweak_overrides) appState.userConfigs[uname].tweak_overrides = {};
+        if (val === "inherit") delete appState.userConfigs[uname].tweak_overrides[ovId];
+        else appState.userConfigs[uname].tweak_overrides[ovId] = val;
         renderUsers();
         updateCounters();
       });
     });
 
-    container.querySelectorAll("[data-wallpaper-user]").forEach((inp) => {
-      inp.addEventListener("input", () => {
-        const uname = inp.dataset.wallpaperUser;
-        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { tasks: [], wallpaper_path: "" };
-        appState.userConfigs[uname].wallpaper_path = inp.value;
-      });
-    });
-
+    // Bind Delete User
     container.querySelectorAll("[data-delete-user]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const uname = btn.dataset.deleteUser;
@@ -692,12 +1033,18 @@
   const updateCounters = () => {
     if (!appState.data) return;
     const items = appState.data.catalog;
-    const selCount = appState.selectedIds.size + (appState.snapCleanup.enabled ? 1 : 0);
+    const tweaksStep = appState.applySystemTweaks && (appState.data.os_tweaks || []).length > 0 ? 1 : 0;
+    const selCount = appState.selectedIds.size + (appState.snapCleanup.enabled ? 1 : 0) + tweaksStep;
     let estMb = 0;
     for (const i of items) {
       if (appState.selectedIds.has(i.id)) estMb += i.est_mb || 0;
     }
-    const userTaskUsers = Object.values(appState.userConfigs).filter((c) => (c.tasks || []).length > 0).length;
+    const userTaskUsers = Object.values(appState.userConfigs).filter((c) => {
+      const hasTasks = (c.tasks || []).length > 0;
+      const hasWp = Boolean((c.wallpaper_path || "").trim());
+      const hasOv = Object.values(c.tweak_overrides || {}).some((v) => v === "enable" || v === "disable");
+      return hasTasks || hasWp || hasOv;
+    }).length;
 
     $("badgeApps").textContent = String(selCount);
     $("badgeUsers").textContent = String(userTaskUsers);
@@ -736,6 +1083,7 @@
   const renderAll = () => {
     renderSystemHeader();
     renderSnapSection();
+    renderSystemTweaks();
     renderCatalog();
     renderUsers();
     renderPowerControls();
@@ -825,6 +1173,9 @@
     try {
       const snap = await api("/api/scan", "POST", {});
       appState.data = snap;
+      appState.savedLogs = snap.saved_logs || [];
+      appState.logsDir = snap.logs_dir || appState.logsDir;
+      initSystemTweaksDefaults(snap.os_tweaks || []);
       syncUserConfigDefaults(snap.users || [], snap.user_tasks || []);
       if (!preserveSelections) {
         applyPreset("recommended", true);
@@ -945,15 +1296,29 @@
       window.location.href = `/api/log?token=${encodeURIComponent(TOKEN)}`;
     });
 
-    // Export / Import JSON profile
+    // Export / Import JSON profile (full PC blueprint — never includes passwords)
     $("btnExportJson").addEventListener("click", () => {
+      const usersBlueprint = (appState.data?.users || []).map((u) => {
+        const cfg = appState.userConfigs[u.username] || {};
+        return {
+          username: u.username,
+          display_name: u.display_name || cfg.display_name || u.username,
+          is_admin: Boolean(u.is_admin),
+          tasks: cfg.tasks || [],
+          wallpaper_path: cfg.wallpaper_path || "",
+          tweak_overrides: cfg.tweak_overrides || {},
+        };
+      });
       const profile = {
-        crossos_profile_version: 1,
+        crossos_profile_version: 2,
         os: appState.data?.system?.os,
         exported_at: new Date().toISOString(),
         selected_ids: Array.from(appState.selectedIds),
         snap_cleanup: appState.snapCleanup,
+        apply_system_tweaks: appState.applySystemTweaks,
+        system_tweaks: appState.systemTweaks,
         user_configs: appState.userConfigs,
+        users_blueprint: usersBlueprint,
         post_action: appState.postAction,
         power_only_on_success: appState.powerOnlyOnSuccess,
       };
@@ -963,7 +1328,7 @@
       a.download = `crossos-profile-${profile.os || "setup"}.json`;
       a.click();
       URL.revokeObjectURL(a.href);
-      toast("Exported setup profile JSON");
+      toast("Exported full PC setup profile JSON");
     });
 
     $("btnImportJson").addEventListener("click", () => $("fileImportJson").click());
@@ -975,12 +1340,53 @@
         const validIds = new Set((appState.data?.catalog || []).map((i) => i.id));
         appState.selectedIds = new Set((parsed.selected_ids || []).filter((id) => validIds.has(id)));
         if (parsed.snap_cleanup) Object.assign(appState.snapCleanup, parsed.snap_cleanup);
-        if (parsed.user_configs) Object.assign(appState.userConfigs, parsed.user_configs);
+        if (typeof parsed.apply_system_tweaks === "boolean") appState.applySystemTweaks = parsed.apply_system_tweaks;
+        if (parsed.system_tweaks && typeof parsed.system_tweaks === "object") {
+          const validTweaks = new Set((appState.data?.os_tweaks || []).map((t) => t.id));
+          for (const [k, v] of Object.entries(parsed.system_tweaks)) {
+            if (validTweaks.has(k)) appState.systemTweaks[k] = Boolean(v);
+          }
+        }
+        const existingUserNames = new Set((appState.data?.users || []).map((u) => u.username));
+        appState.importedMissingUsers = [];
+
+        if (Array.isArray(parsed.users_blueprint) && parsed.users_blueprint.length) {
+          for (const bp of parsed.users_blueprint) {
+            if (!bp.username) continue;
+            if (existingUserNames.has(bp.username)) {
+              appState.userConfigs[bp.username] = {
+                display_name: bp.display_name || bp.username,
+                tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
+                wallpaper_path: bp.wallpaper_path || "",
+                tweak_overrides: { ...(bp.tweak_overrides || {}) },
+              };
+            } else {
+              appState.importedMissingUsers.push(bp);
+            }
+          }
+        } else if (parsed.user_configs) {
+          for (const [uname, cfg] of Object.entries(parsed.user_configs)) {
+            if (existingUserNames.has(uname)) {
+              appState.userConfigs[uname] = {
+                display_name: cfg.display_name || uname,
+                tasks: Array.isArray(cfg.tasks) ? [...cfg.tasks] : [],
+                wallpaper_path: cfg.wallpaper_path || "",
+                tweak_overrides: { ...(cfg.tweak_overrides || {}) },
+              };
+            } else {
+              appState.importedMissingUsers.push({ username: uname, display_name: cfg.display_name || uname, ...cfg });
+            }
+          }
+        }
+
         if (["none", "standby", "shutdown"].includes(parsed.post_action)) appState.postAction = parsed.post_action;
         if (typeof parsed.power_only_on_success === "boolean") appState.powerOnlyOnSuccess = parsed.power_only_on_success;
         appState.activePreset = "custom";
         renderAll();
-        toast("Imported setup profile JSON");
+        const missingMsg = appState.importedMissingUsers.length
+          ? ` (${appState.importedMissingUsers.length} user(s) ready to create in Step 2)`
+          : "";
+        toast(`Imported PC setup profile JSON${missingMsg}`);
       } catch (err) {
         toast(`Invalid profile JSON: ${err.message}`, "err");
       } finally {
@@ -992,6 +1398,7 @@
     $("createUserForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const uname = $("newUsername").value.trim();
+      const displayName = $("newDisplayName").value.trim();
       const pass = $("newPassword").value;
       const conf = $("newPasswordConfirm").value;
       const msgEl = $("createUserMsg");
@@ -1008,12 +1415,17 @@
       msgEl.className = "form-msg hidden";
 
       try {
-        const res = await api("/api/users/create", "POST", { username: uname, password: pass });
+        const res = await api("/api/users/create", "POST", {
+          username: uname,
+          display_name: displayName || uname,
+          password: pass,
+        });
         appState.data.users = res.users;
         syncUserConfigDefaults(res.users, appState.data.user_tasks || []);
         renderUsers();
         updateCounters();
         $("newUsername").value = "";
+        $("newDisplayName").value = "";
         $("newPassword").value = "";
         $("newPasswordConfirm").value = "";
         msgEl.className = "form-msg ok";
@@ -1043,6 +1455,7 @@
       if (appState.job.post_action) appState.postAction = appState.job.post_action;
       if (appState.job.power_only_on_success != null) appState.powerOnlyOnSuccess = Boolean(appState.job.power_only_on_success);
       appState.powerCountdown = appState.job.power_countdown || null;
+      initSystemTweaksDefaults(snap.os_tweaks || []);
       syncUserConfigDefaults(snap.users || [], snap.user_tasks || []);
       applyPreset("recommended", true);
       connectSSE();
