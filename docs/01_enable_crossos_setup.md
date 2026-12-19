@@ -1,153 +1,142 @@
-# Enable Crossos Setup
+# 01 — Enable CrossOS Setup (Prerequisites & Bootstrap)
 
-## The Crossos_setup repository
+## Overview
 
-This repository is a collection of scripts that allow you to setup your System (Mac, Windows, Linux) with ease and in an automated way. Just download the code and use the needed installers. 
+This guide gets your fresh (or existing) Windows, Linux, or macOS system ready to run **CrossOS Setup** — either via the **1-Line Control Center Launcher** (recommended) or by **manually cloning the repository** for standalone CLI scripts.
 
-This section contains instructions to get the base code and pre-requisites into your system, so that you can use the dedicated installers as needed.
+What this prepares:
+- Ensures your OS is up to date (prevents background update locks during installs).
+- Enables the native package manager (`winget`, `apt`, or `Homebrew`) and Git.
+- Sets up a shared folder accessible by both admin and standard user accounts (`/Users/Shared`, `C:\shared`, or `/shared`).
+- Copies the `crossos_setup` repository onto your machine.
 
+---
 
-In this sections setup you will:
-- Ensure your systems package manager is working
-- Install git
-- Ensure your system is setup so that you dont need admin rights for every day tasks.
-- get the Crossos_setup copied to your system
+## Step 0: Update Your Operating System First
 
-The basic tasks are: 
-- Update your OS
-- Install Git
-- clone this repository to your PC
+> **IMPORTANT:** Before running any installer, fully update your operating system and reboot if requested. Pending OS or driver updates frequently lock package managers (`apt`, `winget`, Windows Installer, Xcode CLI tools) and cause partial installs.
 
+- **Windows:** Settings → *Windows Update* → install all pending updates and reboot.
+- **macOS:** System Settings → *General → Software Update* → install updates and reboot.
+- **Linux (Ubuntu / Kubuntu / Mint):**
+  ```bash
+  sudo apt -y update && sudo apt -y upgrade
+  ```
 
+---
 
-## Crossos_setup installation
+## Option A: 1-Line Control Center Bootstrap (Recommended)
 
+Run the single command for your OS from an **admin account**. It installs any missing bootstrap tools (Python 3 / Git / Homebrew on macOS), clones or updates `crossos_setup` into the shared directory, elevates appropriately, and launches the browser-based **CrossOS Setup Control Center**:
 
-### Update your system
+- **Windows 11 (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_win.ps1 | iex
+  ```
+  - Auto-elevates via UAC, ensures Python 3 & Git via `winget`, clones into `C:\shared\crossos_setup`, and launches `crossos_app.py`.
 
-**IMPORTANT**: Before installing any script you should fully update your system. Background (critical) updates will block the installation or parts of it leaving you with a half installed setup. This is specially the case on windows and linux. On mac and windows do this through the system settings menus. On Linux-Ubuntu-based systems with the console command: 
+- **Linux (Ubuntu / Kubuntu / Mint Terminal):**
+  ```bash
+  bash -c "$(wget -qO- https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_linux.sh)"
+  ```
+  - Creates `/shared`, ensures `python3` & `git` via `apt`, clones into `/shared/crossos_setup`, elevates via `sudo`, and opens the Control Center in your regular desktop browser.
 
-```sudo apt -y update && sudo apt -y upgrade```
+- **macOS (Terminal — run as admin user, do NOT prefix with `sudo`):**
+  ```bash
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_mac.sh)"
+  ```
+  - Prompts once for your macOS admin password (securely passed to the Control Center via a `0700` temporary askpass file that is deleted immediately on read) so `.pkg` casks like TeamViewer and VeraCrypt/FUSE-T install completely unattended without hanging.
+  - Runs `mac/00m_postos_install.sh` if Homebrew is missing, clones into `/Users/Shared/crossos_setup`, and launches `crossos_app.py`.
 
-### TDLR summarized Install
+Once the Control Center opens, see [02 — Control Center Guide](02_control_center_guide.md) for a full walkthrough.
 
-IF you know what you are doing, here are all the commands you need. Else refer to the step-by-step instructions in the next section.
+---
 
-***Mac***: From an admin account:
-```
+## Option B: Manual CLI Setup (TL;DR)
+
+If you prefer running the standalone CLI scripts directly without the web Control Center:
+
+**macOS** *(from an admin account — do not use `sudo` for Homebrew):*
+```bash
 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/loscrossos/crossos_setup/HEAD/mac/00m_postos_install.sh)"
 cd /Users/Shared
 git clone https://github.com/loscrossos/crossos_setup
-cd crossos_setup
-cd mac
+cd crossos_setup/mac
 ```
 
-
-**Windows**: From an admin console:
-```
-winget install git.git --silent --accept-source-agreements --scope machine
-mkdir c:\shared
-cd c:\shared 
+**Windows** *(from an Administrator Command Prompt / PowerShell):*
+```bat
+winget install Git.Git --silent --accept-package-agreements --accept-source-agreements --scope machine
+mkdir C:\shared
+cd C:\shared
 git clone https://github.com/loscrossos/crossos_setup
-cd crossos_setup
-cd win
+cd crossos_setup\win
 ```
 
-
-**Linux**: From an admin acccount:
-```
-sudo mkdir /shared && sudo chmod a+rw /shared
+**Linux** *(from an admin account):*
+```bash
+sudo apt update && sudo apt install -y git
+sudo mkdir -p /shared && sudo chmod a+rwx /shared
 cd /shared
 git clone https://github.com/loscrossos/crossos_setup
-cd crossos_setup
-cd lin
+cd crossos_setup/lin
 ```
-
-
-
-### Step-by-Step Installation
-
-Follow the steps below. 
-
-Alternatively watch this video for the same procedure: https://youtu.be/wdZRp-s3GRY
-
 
 ---
-**1.- Get git**
 
-Git is a "version control system". It is used to manage software code. We are going to use it to copy the crossos_setup code to your computer.
+## Manual Step-by-Step Instructions
 
-**MacOS**
+Prefer a video walkthrough of the manual setup? Watch: https://youtu.be/wdZRp-s3GRY
 
-You need brew and git installed. Please read on even if you already have them!
-This Setup installs brew, git and the Macos-compiler CLI tools. It also enables your system for admin/user mode, so you can use brew software from a non-admin account. So even if you have brew you should run it. 
+### 1. Install Package Manager & Git
 
-The command runs a fully silent brew installer (that will enable git). 
-Call this code in the terminal (press Cmd+Space and type terminal). It automatically will ask you for admin password, so do not use sudo on it. copy paste this into the terminal:
+- **macOS:**
+  Run `00m_postos_install.sh` even if you already have Homebrew installed. It installs Xcode CLI tools, Homebrew, and Git silently (with `HOMEBREW_NO_ASK=1` and `NONINTERACTIVE=1` so Homebrew 6.0+/7.0+ never pauses for interactive confirmation) and configures `/opt/homebrew` permissions so non-admin standard accounts can use Homebrew software cleanly:
+  ```bash
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/loscrossos/crossos_setup/HEAD/mac/00m_postos_install.sh)"
+  ```
 
-```
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/loscrossos/crossos_setup/HEAD/mac/00m_postos_install.sh)"
-```
+- **Windows:**
+  Press the Windows key, type `cmd`, choose **Run as Administrator**, and install Git machine-wide via `winget`:
+  ```bat
+  winget install Git.Git --silent --accept-package-agreements --accept-source-agreements --scope machine
+  ```
 
-It should be safe to run this even if you already have brew. The script will then just update it to the latest version or do nothing.
+- **Linux:**
+  Install Git via `apt` if not already present:
+  ```bash
+  sudo apt update && sudo apt install -y git
+  ```
 
-**Windows**
+### 2. Create a Shared Directory Accessible by All Users
 
+Keeping `crossos_setup` in a shared folder lets both your Admin account and your Standard User account run their respective scripts without permission conflicts:
 
-You can directly install git with this command from a cmd-terminal with admin rights. To start an admin-terminal press [Windows-key] and type "cmd" then select "run as Administrator" from the right side of the menu. Then enter this command to install git for all users: 
+| OS | Recommended Path | How to Create (as Admin) |
+| --- | --- | --- |
+| **macOS** | `/Users/Shared` | Already exists by default |
+| **Windows** | `C:\shared` | `mkdir C:\shared` |
+| **Linux** | `/shared` | `sudo mkdir -p /shared && sudo chmod a+rwx /shared` |
 
-```
-winget install git.git --silent --accept-source-agreements --scope machine
-```
+### 3. Clone the Repository & Enter Your OS Folder
 
-**Linux** 
-
-Linux should come with git installed. if not just run this on a terminal on Ubuntu based systems using your admin account:
-
-```
-sudo apt install git
-```
-
-
-
-**2.- Ensure there is a directory accessible by all**
-
-the storage advice for the repository would be:
-
-OS  | where         |  how to enable it (as admin)
---- | ---           | ---   
-mac | /Users/Shared | enabled by default 
-win | c:\shared     | `mkdir c:\shared` 
-lin | /shared       | `sudo mkdir /shared` <br>`sudo chmod a+rw /shared`
-
-
-**3.- enter that directory**
-
-
-
-OS  | command
---- |  ---   
-mac | `cd /Users/Shared` 
-win | `cd c:\shared` 
-lin | `cd /shared`
-
-
-**4.- Get the latest version of the crossos_setup repository**
-
-```
+```bash
+# macOS: cd /Users/Shared
+# Windows: cd C:\shared
+# Linux: cd /shared
 git clone https://github.com/loscrossos/crossos_setup
 cd crossos_setup
 ```
 
-**5.- Enter the directory for your OS**
+Then enter your OS subfolder (`cd mac`, `cd win`, or `cd lin`), or launch the Control Center directly from the repo root with:
+- **Windows (Admin):** `python crossos_app.py`
+- **Linux:** `sudo python3 crossos_app.py`
+- **macOS (Admin user, no sudo):** `python3 crossos_app.py`
 
-Enter the directory for your OS:
+---
 
-OS  | command
---- |  ---   
-mac | `cd mac` 
-win | `cd win` 
-lin | `cd lin`
+## Next Steps
 
-
-
+- [02 — Control Center Guide](02_control_center_guide.md)
+- [06 — Python AI Development Environment Setup](06_development_env_setup.md)
+- [10 — Common Apps & User Management](10_common_apps_and_users.md)

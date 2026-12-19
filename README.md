@@ -1,150 +1,159 @@
-# CrossOS Setup - your productivity toolkit.
+# CrossOS Setup — Your OS-Independent Productivity Toolkit
 
 ## Overview
-Do you use Windows, MacOS, or Linux-and dream of switching the OS without losing your workflow? 
 
-What if you could configure your *current* system in a way that lets you move between Windows, Linux, and macOS without missing a beat? lets say you want to learn python AI programming? if you are going to learn anyway: dont learn "*the windows way*" or "*the linux way*": lets learn "the python way"! 
+Do you use Windows, macOS, or Linux — and dream of switching operating systems without losing your workflow?
 
-You want to learn graphic design, office tasks, Video, Audio editing.. its easier than you think!
+What if you could configure your *current* system so that moving between Windows, Linux, and macOS feels effortless? If you are learning Python AI programming, don't learn *"the Windows way"* or *"the Linux way"* — learn **"the Python way"**! Whether you work in coding, graphic design, office productivity, video editing, or audio production, the best tools are already cross-platform.
 
-OS-migration? Dual-boot? multi-boot? gotcha covered! lets get *OS* *I*ndependent! lets go OSI!
-
-If you move to another OS, you will be already familiar with it. If you dual-boot your workflows stay with you!
+OS migration? Dual-boot? Multi-boot? Got you covered — let's get **OS Independent (OSI)**!
 
 That's exactly what this project aims to do:
- - by focusing on cross-platform, free, and open-source tools wherever possible, you get a consistent, streamlined experience no matter which OS you're on... you might even forget what OS you are currently on!
- - you dont have to use sub-par software. Its already possible to use the best industry standards with comfort! You are getting the best of the best!
+- **Consistent cross-platform workflows**: Focus on free, open-source, industry-standard software available across Windows, Linux, and macOS.
+- **Silent, unattended automation**: No tedious click-through wizards — run once from an admin account, grab a coffee, and come back to a machine configured the way you like it.
+- **Clean multi-user architecture**: Install apps once system-wide from an admin account, then create debloated, privacy-hardened standard user accounts with per-user settings, avatars, wallpapers, scripts, and overrides.
 
-
-And the best part: no complicated intallations! The installation and setup is silent and automated. Start the script, grab a coffee, and come back to a machine that's ready to work as you are already used to - safely and efficiently.
+---
 
 ## Quick Start: CrossOS Setup Control Center (Fresh OS — 1-Line Launch)
 
-Paste the single line for your OS into a terminal on a **completely fresh system** (from an admin account). It automatically bootstraps what is needed, elevates cleanly, and opens the local browser-based Control Center to detect installed software, remove Snaps on Linux, configure OS settings, install grouped app suites (**Base Developer**, **IDE**, **Day-to-Day Tools**), and create/configure standard user accounts:
+Paste the single line for your OS into a terminal on a **completely fresh system** (from an admin account). It automatically installs prerequisites if missing, clones/updates the repository, elevates cleanly, and opens the local browser-based **CrossOS Setup Control Center (v1.7.0)**:
 
 - **Windows 11 (PowerShell):**
   ```powershell
   irm https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_win.ps1 | iex
   ```
-- **Linux (Ubuntu / Kubuntu Terminal):**
+- **Linux (Ubuntu / Kubuntu / Mint Terminal):**
   ```bash
   bash -c "$(wget -qO- https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_linux.sh)"
   ```
-- **macOS (Terminal — admin user, do not prefix with `sudo`):**
+- **macOS (Terminal — run as admin user, do NOT prefix with `sudo`):**
   ```bash
   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_mac.sh)"
   ```
 
-*(Prefer standalone CLI scripts? You can still run `06x_install_dev_core_setup`, `07x_install_dev_ide`, `10x_install_commonapps`, and `admin_manage_user` directly in `win/`, `lin/`, or `mac/` as documented below.)*
+*(Prefer standalone CLI scripts? Every installer — `06x_install_dev_core_setup`, `07x_install_dev_ide`, `10x_install_commonapps`, and `admin_manage_user` — can still be run directly inside `win/`, `lin/`, or `mac/`. See the guides below.)*
+
+---
+
+## What the Control Center Does
+
+The **CrossOS Setup Control Center** (`crossos_app.py`) runs directly on Python 3 using only the standard library (zero external dependencies) and guides you through three steps:
+
+1. **Step 1 — Apps, OS Settings & System-Wide Tweaks**
+   - **Auto-detection & smart presets**: Detects already-installed apps, OS version, GPU (NVIDIA CUDA / Apple Silicon), free disk space, and current OS tweak status across users. One-click presets: *Missing Recommended*, *AI / Python Dev*, *Day-to-Day Desktop*, or *Clear All*.
+   - **Linux Snap-Free Migration**: Detects Snap packages and user data (`~/snap`), optionally backs up user data, installs native `.deb` Firefox first, purges `snapd`, and pins `/etc/apt/preferences.d/nosnap.pref` to block Snap from returning.
+   - **Grouped App Suites**: *System & OS Settings*, *Base Developer Tools*, *Code Editors / IDEs*, and *Day-to-Day Tools* (14 common apps installed system-wide for all users).
+   - **OS-Specific Tweaks (System-Wide Defaults)**: Dark Mode, Set Firefox as Default Browser, Pin Terminal/CMD to Dock/Taskbar, Default Terminal/CMD Starting Folder, Windows Explorer Tree View + File Suffixes + Win11 Classic Context Menu, Linux Windows-Style Alt+Tab + Dolphin/Nautilus Tree View, and macOS Windows-Style Scroll + Auto-Hide Menu Bar + Finder Expandable List View + Fast Keyboard Repeat.
+   - **Per-App Dock / Taskbar Pinning**: Click `📌` on any supported app card to pin it to the Dock or Taskbar for all users.
+
+2. **Step 2 — User Management, Privacy & Per-User Overrides**
+   - **Instant User Creation**: Creates standard local accounts immediately with automatic **Windows debloating + first-login OOBE privacy skip** and **macOS Tahoe/Sequoia Setup Assistant skip** (Apple Account, Age Group, Liquid Glass, Touch ID, Siri, etc.) so new users land straight on the desktop.
+   - **Compact Collapsible User Cards**: Cards start collapsed showing the user's circular picture/initials, role badge, and summary chips; click any card to expand or use **Expand All / Collapse All**.
+   - **Full Account Controls**: Change Shown Name, Reset Password, Toggle **Admin ↔ Standard User**, Delete User, Visual **User Picture (Avatar)** & **Desktop Wallpaper** file picker with thumbnail preview, Per-User Setup Scripts, Per-OS **Privacy & First-Login Onboarding** controls (with 1-click *Disable All* & *Apply Now*), Per-User **Git Identity & Ed25519 SSH Key Inspector/Generator**, and Per-User **OS Tweak Overrides** (*Inherit / On / Off*).
+
+3. **Step 3 — Review, Live Execution, Logs & Power Actions**
+   - **Dry-Run Execution Plan**: Preview every step and shell command before executing.
+   - **Live Output Console & Persistent Logs**: Real-time streaming output, search filter, sleep inhibition during long installs, 1-click **Retry Failed Only**, and automatic persistent logs saved to `logs/crossos_run_YYYYMMDD_HHMMSS.log` (browsable and downloadable at any time).
+   - **Completion Banner & Post-Run Power Actions**: Prominent timer-based completion banner (confirmable from both top banner and sticky bottom bar) plus optional **Standby** or **Shut Down** after completion with a 30-second cancelable countdown.
+
+4. **Maintenance & PC Migration**
+   - **Export / Import Profile JSON (`v2`)**: Back up your entire PC setup (selected apps, pinned apps, terminal folder, system tweaks, user blueprints, avatars, wallpapers, Git identity, privacy options, and per-user overrides) to replicate your exact setup on a new computer. *Passwords and private SSH keys are never exported.*
+   - **⚡ Upgrade Apps**: 1-click system-wide package upgrade (`winget upgrade --all`, `apt upgrade` snap-free, or `brew update && brew upgrade`).
+   - **🖥 Desktop Icon & ⬆ Self-Update**: Create an Admin Desktop launcher in 1 click, and get notified automatically when a newer version is available on GitHub with 1-click self-update and restart.
+
+---
 
 ## Vision
 
 This project focuses on:
-- Learn-Once-Use-Forever: What you learn should ideally apply to any OS. 
-- Cross-Platform Eco-Systems: Install essential tools that work seamlessly across all major operating systems. 
-- Open Source first: free open source apps where possible. Free-Proprietary apps only when essential. Only free apps!
-- Bloat-free defaults - no unused packages and clutter. Lets stay efficient!
-- Optional AI/dev setup - Ready-to-go AI enabled Python setup (CUDA-enabled for Windows/Linux)
-- Safe & transparent - No admin rights until you approve. No system-hacks: only safe settings using official system mechanisms. Optmizations on the edge of this remain optional.
-- Free Information. All information and code is free! we should not pay for wisdom.
+- **Learn-Once-Use-Forever**: What you learn should apply to any OS.
+- **Cross-Platform Ecosystems**: Industry-standard tools that behave consistently across Windows, Linux, and macOS.
+- **Open Source First**: Free open-source apps wherever possible; free proprietary tools only when essential.
+- **Bloat-Free & Privacy-First Defaults**: Remove clutter and skip or disable invasive onboarding/telemetry prompts.
+- **Optional GPU-Accelerated AI/Dev Setup**: Ready-to-go multi-version Python setup with CUDA (Windows/Linux) or Apple Metal (macOS).
+- **Safe & Transparent**: No system hacks — only official OS mechanisms (`winget`, `apt`, `brew`, `reg`, `defaults`, `dconf`, `dscl`), with full command previews and logs.
 
-Perfect for:
-- Developers who work across OSes
-- Designers, writers, or researchers who switch devices
-- Anyone who wants a clean, efficient setup
+---
 
-## Mission
+## Supported Systems & Requirements
 
-what you will find here:
-- Information on how to setup your system so that you can move with ease across MacOS, Windows and Linux.
-- Installers for automatic software setup of OS independent configurations for diverse areas 
-- Information on how to get OS independent workflows using the best software available
-- step-by-step guides to get to your goal
+Your OS should be a currently supported release from its vendor. You can safely run CrossOS Setup on either a **completely fresh OS** or an **existing system** (already-installed tools are detected and skipped or updated).
 
+| OS | System | Architecture | Status |
+| --- | --- | --- | --- |
+| **macOS** | **macOS Tahoe (26)** & **Sequoia (15)** | Apple Silicon (ARM64) | Tested (primary focus) |
+| **macOS** | macOS Sonoma (14) / Ventura (13) | ARM64 / x64 | Supported |
+| **Windows** | **Windows 11 Pro / Home** | x64 | Tested (primary focus) |
+| **Linux** | **Kubuntu LTS 24.04 / 26.04** | x64 | Tested (primary focus) |
+| **Linux** | Ubuntu LTS 24.04 / 26.04 | x64 | Tested |
+| **Linux** | Linux Mint 22.x | x64 | Tested |
 
+**Nomenclature:** OS-specific scripts are suffixed with **`w`** (Windows), **`l`** (Linux), or **`m`** (macOS). Features applying across all platforms are marked **CrossOS** or **OSI**.
 
+---
 
+## Documentation Guides
 
-# Preparation
+> **IMPORTANT:** Before making changes to an existing system with personal data, always create a backup of your important files.
 
-The CrossOS-Setup consists of a base setup and scripts for different goals. 
+| Step | Topic | Document |
+| --- | --- | --- |
+| **01** | Prerequisites, Package Managers, Fresh-OS Launch & Repo Clone | [01 — Enable CrossOS Setup](docs/01_enable_crossos_setup.md) |
+| **02** | CrossOS Setup Control Center Complete Reference (UI, Tweaks, Privacy, Migration, Security) | [02 — Control Center Guide](docs/02_control_center_guide.md) |
+| **06–07** | Python AI Development Environment & IDEs (CUDA / Metal / Python 3.8–3.14) | [06 — Development Environment Setup](docs/06_development_env_setup.md) |
+| **10** | Day-to-Day Common Apps (14 Apps) & Local User Management Scripts | [10 — Common Apps & User Management](docs/10_common_apps_and_users.md) |
 
-## Installation overview 
-Just clone this repository and install whatever modules you need from it. Use the pre-configured setup to OSI*fy* your computer.
+---
 
+## Repository Structure
 
-More precisely, this is what we are going to do:
+```text
+crossos_setup/
+├── start_win.ps1              # Windows 1-line fresh-OS bootstrapper & launcher
+├── start_linux.sh             # Linux 1-line fresh-OS bootstrapper & launcher
+├── start_mac.sh               # macOS 1-line fresh-OS bootstrapper & launcher
+├── crossos_app.py             # Zero-dependency Python 3 Control Center server
+├── app/                       # Browser UI (index.html, styles.css, app.js)
+├── docs/                      # Detailed setup & reference documentation
+├── win/                       # Windows standalone scripts & installers (.bat)
+│   ├── 06w_install_dev_core_setup.bat
+│   ├── 07w_install_dev_ide.bat
+│   ├── 10w_install_commonapps.bat
+│   ├── admin_manage_user.bat
+│   ├── check06_dev_core_setup.bat
+│   ├── user_dev_install.bat
+│   └── installers/
+├── lin/                       # Linux standalone scripts, installers & settings (.sh)
+│   ├── 06l_install_dev_core_setup.sh
+│   ├── 07l_install_dev_ide.sh
+│   ├── 10l_install_commonapps.sh
+│   ├── admin_manage_user.sh
+│   ├── check06_dev_core_setup.sh
+│   ├── user_dev_install.sh
+│   ├── installers/
+│   └── settings/
+├── mac/                       # macOS standalone scripts, installers & settings (.sh)
+│   ├── 00m_postos_install.sh
+│   ├── 06m_install_dev_core_setup.sh
+│   ├── 07m_install_dev_ide.sh
+│   ├── 10m_install_commonapps.sh
+│   ├── admin_manage_user.sh
+│   ├── check06_dev_core_setup.sh
+│   ├── user_dev_install.sh
+│   ├── installers/
+│   └── settings/
+└── winuser_account_debloat.bat # Per-user Windows bloatware removal script
+```
 
-- **System Requirements**: check the pre-requisites,  supported systems and hardware, so you know if this works for you
-- **Enable Crossos**: lets get the installer files ready in your PC.
-    - **Update your system**: get the latest updates for your system: else the installation may fail
-    - **Enable the package manager**: enables a sofware package manager
-    - **Get Git**: ensure Git is installed (or perform a one liner easy install)
-    - **Download the repository** downlad the installer files. just follow instructions.
-- **Setup your system** install the script you need! currently Available:
-    - **Python AI Development EnvironmentSetup** a full AI development setup
-        - System checker: see what your system is missing to do AI development
-        - Setup Installer: Install and setup all needed packages fully automatically
-    
+---
 
+## Roadmap
 
-
-
-
-
-### System Requirements
-
-Currently Focus on:
-
-- MacOS Sequoia, Windows11, Kubuntu Linux (Debian based systems)
-- NVidia CUDA capable cards and Apple Silicone (ARM).
-
-**Nomenclature**
-
-If instructions are for a specific OS, they will be marked as such (Mac/Win/Lin). If instructions apply to all systems the same they will be marked as **CrossOS** or **OSI** (OS Independent). 
-
-**OS Version**
-
-Your OS should be supported by the manufacturer! 
-If you open support requests for Windows95 you likely wont get answers.
-
-
-The scripts were tested on the following OS:
-
-OS  | System            |Arch   | Tested
---- |---                | ---   | ---
-Mac |***MacOS Sequoia***| ARM   | works (focus)
-Mac |MacOS Sonoma       | ---   | untested but should work
-Mac |MacOS Ventura      | x64   | works
-Win |***Windows11pro*** | x64   | works (focus)
-Lin |***KunbuntuLTS24***| x64   | works (focus)
-Lin |Mint 22.01         | x64   | works 
-Lin |Ubutu LTS24        | x64   | works 
-
-
-
-**Installed Software**: You can safely start from a fully empty system installation or a running system. You can apply the scripts even if you have some of the tools installed, in that case the installed tool will be either updated or skipped.
-
-
-## Lets start
-
-**IMPORTANT:** Before making changes to an existing system, make sure to create a backup of your important files!
-
-Step            | Comment                                   | Document
----             | ---                                       | ---
-pre-requisite   | enable package manager and clone this repo| [Enable Crossos Document](https://github.com/loscrossos/crossos_setup/blob/main/docs/01_enable_crossos_setup.md) 
-Setup           | Python AI Development Setup               | [Development Environment setup](https://github.com/loscrossos/crossos_setup/blob/main/docs/06_development_env_setup.md)
-
-
-
-
-
-
-
-# ROADMAP
-
-
-- [x] Python AI-Development-Setup (MacWinLin)
-- [ ] DualBoot-Setup (WinLin)
-- [ ] day-to-day productivity Setup (MacWinLin)
-- [ ] specialized setups
+- [x] Python AI Development Setup (Windows, Linux, macOS)
+- [x] Day-to-Day Productivity Common Apps Suite (Windows, Linux, macOS)
+- [x] Zero-Dependency Browser Control Center with Live Logs & Persistent Log History
+- [x] Multi-User Account Management, Privacy Hardening & First-Login Wizard Bypass
+- [x] PC Migration Blueprint Export / Import JSON & GitHub Self-Update
+- [ ] Dual-Boot Setup Guide (Windows + Linux)
+- [ ] Specialized Setups (Virtualization, Creative Studio, Self-Hosted Services)
