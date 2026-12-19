@@ -18,6 +18,8 @@
     step: 1,
     data: null,
     selectedIds: new Set(),
+    pinnedIds: new Set(),
+    terminalDefaultDir: "",
     snapCleanup: {
       enabled: false,
       install_deb_firefox_first: true,
@@ -39,6 +41,8 @@
     postAction: "none",
     powerOnlyOnSuccess: false,
     powerCountdown: null,
+    completionDismissed: false,
+    completionTimerId: null,
     sse: null,
     activePreset: "recommended",
   };
@@ -101,6 +105,8 @@
 
   const buildPayload = () => ({
     selected_ids: Array.from(appState.selectedIds),
+    pinned_ids: Array.from(appState.pinnedIds),
+    terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
     snap_cleanup: appState.snapCleanup,
     apply_system_tweaks: appState.applySystemTweaks,
     system_tweaks: appState.systemTweaks,
@@ -217,6 +223,95 @@
     if (sys.os === "windows") {
       $("createUserHint").textContent =
         "Creates a standard local Windows account, removes provisioned bloatware system-wide, and configures automatic first-login debloating.";
+      $("inputTerminalDefaultDir").placeholder = "e.g. C:\\dev (leave blank for Windows default)";
+    } else if (sys.os === "macos") {
+      $("inputTerminalDefaultDir").placeholder = "e.g. ~/dev (leave blank for macOS default)";
+    } else {
+      $("inputTerminalDefaultDir").placeholder = "e.g. ~/dev or /shared/dev (leave blank for Linux default)";
+    }
+
+    // Show macOS admin unlock bar if on macOS and sudo askpass password is not cached yet
+    const macAuth = $("macosAuthBanner");
+    if (sys.os === "macos" && !sys.macos_sudo_cached) {
+      macAuth.classList.remove("hidden");
+    } else {
+      macAuth.classList.add("hidden");
+    }
+  };
+
+  const formatDuration = (secs) => {
+    const s = Math.max(0, Math.round(secs || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const rem = s % 60;
+    if (h > 0) return `${h}h ${m}m ${rem}s`;
+    if (m > 0) return `${m}m ${rem}s`;
+    return `${rem}s`;
+  };
+
+  const renderCompletionBanner = () => {
+    const banner = $("completionBanner");
+    const bottomBar = document.querySelector(".bottom-bar");
+    const job = appState.job;
+    const finished = job && !job.running && job.finished_at && (job.steps || []).length > 0;
+
+    if (!finished || appState.completionDismissed) {
+      banner.classList.add("hidden");
+      bottomBar?.classList.remove("done-ok", "done-warn");
+      if (appState.completionTimerId) {
+        clearInterval(appState.completionTimerId);
+        appState.completionTimerId = null;
+      }
+      return;
+    }
+
+    const steps = job.steps || [];
+    const okN = steps.filter((s) => s.status === "done").length;
+    const failN = steps.filter((s) => s.status === "failed").length;
+    const cancN = steps.filter((s) => s.status === "cancelled").length;
+    const agoSec = Math.max(0, Math.floor((Date.now() - job.finished_at) / 1000));
+    const tookStr = formatDuration(job.total_duration_s || 0);
+    const agoStr = formatDuration(agoSec);
+
+    banner.classList.remove("hidden", "status-ok", "status-warn", "status-fail");
+    bottomBar?.classList.remove("done-ok", "done-warn");
+
+    if (cancN > 0 && okN === 0) {
+      banner.classList.add("status-fail");
+      bottomBar?.classList.add("done-warn");
+      $("completionIcon").textContent = "⊘";
+      $("completionTitle").textContent = `Setup Cancelled (${cancN} step${cancN === 1 ? "" : "s"} skipped)`;
+    } else if (failN > 0 || cancN > 0) {
+      banner.classList.add("status-warn");
+      bottomBar?.classList.add("done-warn");
+      $("completionIcon").textContent = "⚠️";
+      $("completionTitle").textContent = `Setup Finished — ${okN}/${steps.length} succeeded, ${failN} failed`;
+    } else {
+      banner.classList.add("status-ok");
+      bottomBar?.classList.add("done-ok");
+      $("completionIcon").textContent = "🎉";
+      $("completionTitle").textContent = `Setup Complete — All ${okN} step${okN === 1 ? "" : "s"} succeeded!`;
+    }
+
+    const logNote = job.current_log_name ? ` · Log: ${job.current_log_name}` : "";
+    $("completionMeta").textContent = `Finished ${agoStr} ago · Total time: ${tookStr}${logNote}`;
+    $("btnBannerRetry").classList.toggle("hidden", failN + cancN === 0);
+
+    // Highlight bottom bar with live completion status too
+    $("bottomSummary").textContent =
+      failN === 0 && cancN === 0
+        ? `✅ Setup complete (${okN}/${steps.length} ok) · Took ${tookStr} · Finished ${agoStr} ago`
+        : `⚠ Setup finished (${okN} ok, ${failN} failed) · Took ${tookStr} · Finished ${agoStr} ago`;
+
+    if (!appState.completionTimerId) {
+      appState.completionTimerId = setInterval(() => {
+        if (!appState.job || appState.job.running || !appState.job.finished_at || appState.completionDismissed) {
+          clearInterval(appState.completionTimerId);
+          appState.completionTimerId = null;
+          return;
+        }
+        renderCompletionBanner();
+      }, 1000);
     }
   };
 
@@ -338,15 +433,22 @@
         );
       });
 
+      const dockWord = appState.data.system?.os === "macos" ? "Dock" : "Taskbar";
       const cardsHtml = visible
         .map((i) => {
           const checked = appState.selectedIds.has(i.id);
+          const pinned = appState.pinnedIds.has(i.id);
           return `
             <div class="app-card ${checked ? "selected" : ""}" data-id="${esc(i.id)}">
               <input type="checkbox" ${checked ? "checked" : ""} aria-label="${esc(i.name)}" />
               <div class="app-card-body">
                 <div class="app-card-top">
                   <span class="app-name">${esc(i.name)}</span>
+                  ${
+                    i.pinnable
+                      ? `<button type="button" class="pin-btn ${pinned ? "pinned" : ""}" data-pin-id="${esc(i.id)}" title="Pin ${esc(i.name)} to ${dockWord}">${pinned ? `📌 ${dockWord}` : `📌 Pin`}</button>`
+                      : ""
+                  }
                 </div>
                 <div class="app-desc">${esc(i.description)}</div>
                 <div class="app-meta">
@@ -385,8 +487,20 @@
 
     container.innerHTML = htmlParts.join("");
 
+    container.querySelectorAll("[data-pin-id]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const pid = btn.dataset.pinId;
+        if (appState.pinnedIds.has(pid)) appState.pinnedIds.delete(pid);
+        else appState.pinnedIds.add(pid);
+        renderCatalog();
+        updateCounters();
+      });
+    });
+
     container.querySelectorAll(".app-card").forEach((card) => {
       card.addEventListener("click", (e) => {
+        if (e.target.closest("[data-pin-id]")) return;
         const id = card.dataset.id;
         const cb = card.querySelector('input[type="checkbox"]');
         if (e.target !== cb) cb.checked = !cb.checked;
@@ -1034,7 +1148,9 @@
     if (!appState.data) return;
     const items = appState.data.catalog;
     const tweaksStep = appState.applySystemTweaks && (appState.data.os_tweaks || []).length > 0 ? 1 : 0;
-    const selCount = appState.selectedIds.size + (appState.snapCleanup.enabled ? 1 : 0) + tweaksStep;
+    const pinStep = appState.pinnedIds.size > 0 || (appState.applySystemTweaks && appState.systemTweaks.pin_terminal_dock) ? 1 : 0;
+    const termStep = (appState.terminalDefaultDir || "").trim() ? 1 : 0;
+    const selCount = appState.selectedIds.size + (appState.snapCleanup.enabled ? 1 : 0) + tweaksStep + pinStep + termStep;
     let estMb = 0;
     for (const i of items) {
       if (appState.selectedIds.has(i.id)) estMb += i.est_mb || 0;
@@ -1050,7 +1166,11 @@
     $("badgeUsers").textContent = String(userTaskUsers);
     $("badgePlan").textContent = String(selCount + userTaskUsers);
 
-    $("bottomSummary").textContent = `${selCount} system item${selCount === 1 ? "" : "s"} · ${userTaskUsers} user config${userTaskUsers === 1 ? "" : "s"} · ~${formatMB(estMb)}`;
+    const finished = appState.job && !appState.job.running && appState.job.finished_at && !appState.completionDismissed;
+    if (!finished) {
+      const pinTxt = appState.pinnedIds.size ? ` · 📌 ${appState.pinnedIds.size} pinned` : "";
+      $("bottomSummary").textContent = `${selCount} system item${selCount === 1 ? "" : "s"} · ${userTaskUsers} user config${userTaskUsers === 1 ? "" : "s"}${pinTxt} · ~${formatMB(estMb)}`;
+    }
 
     $("btnPrevStep").classList.toggle("hidden", appState.step === 1);
     const nextBtn = $("btnNextStep");
@@ -1084,10 +1204,12 @@
     renderSystemHeader();
     renderSnapSection();
     renderSystemTweaks();
+    $("inputTerminalDefaultDir").value = appState.terminalDefaultDir || "";
     renderCatalog();
     renderUsers();
     renderPowerControls();
     renderSavedLogs();
+    renderCompletionBanner();
     updateCounters();
   };
 
@@ -1109,16 +1231,19 @@
       }
       renderPowerControls();
       renderPlanAndJob();
+      renderCompletionBanner();
     });
 
     es.addEventListener("run_started", (e) => {
       appState.job = JSON.parse(e.data);
       appState.viewingSavedLog = null;
       appState.powerCountdown = null;
+      appState.completionDismissed = false;
       appState.logs = [];
       renderPowerControls();
       renderLogs();
       renderPlanAndJob();
+      renderCompletionBanner();
       refreshSavedLogs();
     });
 
@@ -1158,8 +1283,10 @@
 
     es.addEventListener("run_finished", async (e) => {
       appState.job = JSON.parse(e.data);
+      appState.completionDismissed = false;
       renderPlanAndJob();
       renderLogs();
+      renderCompletionBanner();
       await refreshSavedLogs();
       toast("Setup finished — log saved to disk");
       await doRescan(true);
@@ -1217,6 +1344,43 @@
       appState.showCommands = !appState.showCommands;
       $("btnToggleCommands").textContent = appState.showCommands ? "Hide Commands" : "Show Commands";
       renderPlanAndJob();
+    });
+
+    $("inputTerminalDefaultDir").addEventListener("input", (e) => {
+      appState.terminalDefaultDir = e.target.value;
+      updateCounters();
+    });
+
+    $("macosAuthForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pw = $("macosAdminPass").value;
+      const btn = $("btnMacosAuth");
+      btn.disabled = true;
+      btn.textContent = "Verifying…";
+      try {
+        const res = await api("/api/macos/sudo-auth", "POST", { password: pw });
+        if (appState.data?.system) appState.data.system.macos_sudo_cached = Boolean(res.macos_sudo_cached);
+        $("macosAdminPass").value = "";
+        renderSystemHeader();
+        toast("macOS admin password cached — .pkg installs will now run unattended!");
+      } catch (err) {
+        toast(`Auth failed: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Unlock Silent Installs";
+      }
+    });
+
+    $("btnBannerViewLog").addEventListener("click", () => {
+      setStep(3);
+      setTimeout(() => $("consoleBody")?.scrollIntoView({ behavior: "smooth", block: "center" }), 80);
+    });
+    $("btnBannerRescan").addEventListener("click", () => doRescan(true));
+    $("btnBannerRetry").addEventListener("click", () => $("btnRetryFailed").click());
+    $("btnBannerDismiss").addEventListener("click", () => {
+      appState.completionDismissed = true;
+      renderCompletionBanner();
+      updateCounters();
     });
 
     $("btnStartRun").addEventListener("click", async () => {
@@ -1314,6 +1478,8 @@
         os: appState.data?.system?.os,
         exported_at: new Date().toISOString(),
         selected_ids: Array.from(appState.selectedIds),
+        pinned_ids: Array.from(appState.pinnedIds),
+        terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
         snap_cleanup: appState.snapCleanup,
         apply_system_tweaks: appState.applySystemTweaks,
         system_tweaks: appState.systemTweaks,
@@ -1339,6 +1505,8 @@
         const parsed = JSON.parse(await file.text());
         const validIds = new Set((appState.data?.catalog || []).map((i) => i.id));
         appState.selectedIds = new Set((parsed.selected_ids || []).filter((id) => validIds.has(id)));
+        appState.pinnedIds = new Set((parsed.pinned_ids || []).filter((id) => validIds.has(id)));
+        appState.terminalDefaultDir = typeof parsed.terminal_default_dir === "string" ? parsed.terminal_default_dir : "";
         if (parsed.snap_cleanup) Object.assign(appState.snapCleanup, parsed.snap_cleanup);
         if (typeof parsed.apply_system_tweaks === "boolean") appState.applySystemTweaks = parsed.apply_system_tweaks;
         if (parsed.system_tweaks && typeof parsed.system_tweaks === "object") {

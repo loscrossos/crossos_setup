@@ -45,6 +45,35 @@
     <!-- Warnings Banner -->
     <section class="warnings-banner hidden" id="warningsBanner"></section>
 
+    <!-- Prominent Colorful Timer-Based Completion Banner (visible from any tab when a run finishes) -->
+    <section class="completion-banner hidden" id="completionBanner">
+      <div class="completion-main">
+        <div class="completion-icon" id="completionIcon">🎉</div>
+        <div>
+          <div class="completion-title" id="completionTitle">Setup Complete!</div>
+          <div class="completion-meta" id="completionMeta">Finished 0s ago · Total duration: 0s</div>
+        </div>
+      </div>
+      <div class="completion-actions">
+        <button class="btn btn-sm completion-btn" id="btnBannerViewLog">View Log</button>
+        <button class="btn btn-sm completion-btn" id="btnBannerRescan">Re-Scan</button>
+        <button class="btn btn-sm completion-btn hidden" id="btnBannerRetry">Retry Failed</button>
+        <button class="btn btn-sm completion-btn-ghost" id="btnBannerDismiss" aria-label="Dismiss">✕</button>
+      </div>
+    </section>
+
+    <!-- macOS Admin Auth Unlock Bar (only shown on macOS if password wasn't cached at launch) -->
+    <section class="macos-auth-banner hidden" id="macosAuthBanner">
+      <div>
+        <strong>🔐 Unlock Unattended macOS .pkg Installs (TeamViewer, VeraCrypt / FUSE-T)</strong>
+        <div class="muted">Enter your macOS admin password once (held in memory only) so Homebrew .pkg casks never pause for a password prompt.</div>
+      </div>
+      <form id="macosAuthForm" class="macos-auth-form" autocomplete="off">
+        <input type="password" id="macosAdminPass" placeholder="macOS admin password" required />
+        <button type="submit" class="btn btn-primary btn-sm" id="btnMacosAuth">Unlock Silent Installs</button>
+      </form>
+    </section>
+
     <!-- 3-Step Guided Stepper -->
     <nav class="stepper" aria-label="Setup Steps">
       <button class="step-tab active" data-step="1">
@@ -94,6 +123,19 @@
 
         <!-- OS-Specific System-Wide Tweaks (Overrideable Per User in Step 2) -->
         <div class="card tweaks-card hidden" id="systemTweaksSection"></div>
+
+        <!-- Developer Terminal Starting Folder (Dev Tweak) -->
+        <div class="card dev-terminal-card" id="devTerminalSection">
+          <div class="dev-terminal-row">
+            <div>
+              <div style="font-weight:700; font-size:14.2px;">📁 Default Terminal / CMD Starting Folder <span class="pill pill-accent" style="margin-left:6px;">Dev Tweak</span></div>
+              <p class="muted">Optional starting directory when you open an interactive Terminal / Command Prompt / PowerShell window (safely ignored by scripts; included in Export JSON).</p>
+            </div>
+            <div class="dev-terminal-input-wrap">
+              <input type="text" id="inputTerminalDefaultDir" class="wallpaper-input" placeholder="e.g. ~/dev (leave blank for OS default)" />
+            </div>
+          </div>
+        </div>
 
         <!-- Dynamic Category Sections -->
         <div id="catalogContainer"></div>

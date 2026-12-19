@@ -160,6 +160,184 @@ html, body {
   color: var(--amber);
 }
 
+/* Prominent Colorful Timer-Based Completion Banner */
+.completion-banner {
+  max-width: 1180px;
+  width: calc(100% - 56px);
+  margin: 14px auto 0;
+  padding: 16px 20px;
+  border-radius: var(--radius);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  color: #ffffff;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.28);
+  animation: bannerPop 0.35s ease, gradientShift 6s ease infinite;
+  background-size: 200% 200%;
+}
+
+.completion-banner.status-ok {
+  background-image: linear-gradient(120deg, #059669, #10b981, #0d9488);
+}
+
+.completion-banner.status-warn {
+  background-image: linear-gradient(120deg, #d97706, #f59e0b, #ea580c);
+}
+
+.completion-banner.status-fail {
+  background-image: linear-gradient(120deg, #dc2626, #e11d48, #be123c);
+}
+
+@keyframes bannerPop {
+  from { opacity: 0; transform: translateY(-8px) scale(0.99); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@keyframes gradientShift {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.completion-main {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.completion-icon {
+  font-size: 28px;
+  line-height: 1;
+}
+
+.completion-title {
+  font-size: 16px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+
+.completion-meta {
+  font-size: 13px;
+  opacity: 0.94;
+  margin-top: 2px;
+  font-family: var(--mono);
+}
+
+.completion-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.completion-btn {
+  background: rgba(255, 255, 255, 0.2);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+}
+
+.completion-btn:hover {
+  background: rgba(255, 255, 255, 0.32);
+}
+
+.completion-btn-ghost {
+  background: transparent;
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  padding: 5px 9px;
+}
+
+.completion-btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+/* macOS Admin Auth Unlock Banner */
+.macos-auth-banner {
+  max-width: 1180px;
+  width: calc(100% - 56px);
+  margin: 14px auto 0;
+  padding: 13px 18px;
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.macos-auth-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.macos-auth-form input {
+  padding: 7px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 13px;
+  width: 210px;
+}
+
+/* Developer Terminal Default Folder Card */
+.dev-terminal-card {
+  margin-bottom: 20px;
+  padding: 14px 18px;
+}
+
+.dev-terminal-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.dev-terminal-input-wrap {
+  min-width: 260px;
+  flex: 0 1 340px;
+}
+
+.dev-terminal-input-wrap .wallpaper-input {
+  margin-top: 0;
+}
+
+/* Pin to Dock / Taskbar Button on App Cards */
+.pin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: all 0.14s ease;
+}
+
+.pin-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.pin-btn.pinned {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
 /* Warnings */
 .warnings-banner {
   max-width: 1180px;
@@ -1248,6 +1426,24 @@ html, body {
   backdrop-filter: blur(12px);
   border-top: 1px solid var(--border);
   box-shadow: var(--shadow);
+}
+
+.bottom-bar.done-ok {
+  background: linear-gradient(90deg, #059669, #0d9488);
+  border-top-color: rgba(255, 255, 255, 0.25);
+}
+
+.bottom-bar.done-ok .bottom-summary {
+  color: #ffffff;
+}
+
+.bottom-bar.done-warn {
+  background: linear-gradient(90deg, #d97706, #ea580c);
+  border-top-color: rgba(255, 255, 255, 0.25);
+}
+
+.bottom-bar.done-warn .bottom-summary {
+  color: #ffffff;
 }
 
 .bottom-summary {

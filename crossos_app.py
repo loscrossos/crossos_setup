@@ -11,6 +11,7 @@ and post-install re-scan verification.
 from __future__ import annotations
 
 import argparse
+import atexit
 import ctypes
 import glob
 import http.server
@@ -33,12 +34,200 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
 LOG_FILENAME_RE = re.compile(r"^crossos_run_[0-9]{8}_[0-9]{6}(?:_[0-9]+)?\.log$")
 VALID_POWER_ACTIONS = ("none", "standby", "shutdown")
+
+
+class MacSudoManager:
+    """Manages SUDO_ASKPASS on macOS so Homebrew .pkg casks (TeamViewer, VeraCrypt/FUSE-T) never hang waiting for TTY input."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._password: str | None = None
+        self._tmp_dir: Path | None = None
+        self._askpass_path: Path | None = None
+        atexit.register(self.cleanup)
+
+    def _ensure_dir(self) -> Path:
+        if self._tmp_dir is None or not self._tmp_dir.exists():
+            d = Path(tempfile.mkdtemp(prefix="crossos_askpass_"))
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+            self._tmp_dir = d
+        return self._tmp_dir
+
+    def _write_script(self, content: str) -> Path:
+        d = self._ensure_dir()
+        p = d / "askpass.sh"
+        p.write_text(content, encoding="utf-8")
+        os.chmod(p, 0o700)
+        self._askpass_path = p
+        return p
+
+    def is_cached(self) -> bool:
+        with self._lock:
+            return self._password is not None
+
+    def set_password(self, password: str, verify: bool = True) -> tuple[bool, str]:
+        if OS_KEY != "macos":
+            return True, "Not macOS"
+        if not password:
+            return False, "Password cannot be empty."
+        if verify:
+            try:
+                p = subprocess.run(
+                    ["sudo", "-S", "-v"],
+                    input=password + "\n",
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=15,
+                )
+                if p.returncode != 0:
+                    return False, "Incorrect macOS admin password."
+            except Exception as exc:
+                return False, f"Failed to verify password: {exc}"
+        with self._lock:
+            self._password = password
+            # Safely single-quote password for printf without shell expansion
+            quoted = "'" + password.replace("'", "'\"'\"'") + "'"
+            self._write_script(f"#!/bin/bash\nprintf '%s\\n' {quoted}\n")
+        return True, "macOS admin password cached for unattended .pkg installs."
+
+    def load_from_file(self, path_str: str) -> bool:
+        if OS_KEY != "macos" or not path_str:
+            return False
+        p = Path(path_str)
+        try:
+            if not p.is_file():
+                return False
+            pw = p.read_text(encoding="utf-8").rstrip("\r\n")
+        finally:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                if p.parent.name.startswith("crossos_auth_"):
+                    p.parent.rmdir()
+            except OSError:
+                pass
+        if not pw:
+            return False
+        ok, _ = self.set_password(pw, verify=False)
+        return ok
+
+    def get_askpass_path(self) -> str:
+        if OS_KEY != "macos":
+            return ""
+        with self._lock:
+            if self._askpass_path and self._askpass_path.exists():
+                return str(self._askpass_path)
+            # Fallback: native macOS GUI password dialog so brew .pkg casks NEVER hang silently in background!
+            gui_script = (
+                "#!/bin/bash\n"
+                "osascript -e 'display dialog \"CrossOS Setup needs your macOS administrator password to install system packages (e.g. TeamViewer, VeraCrypt/FUSE-T):\" "
+                "default answer \"\" with hidden answer with title \"CrossOS Setup\" buttons {\"Cancel\",\"OK\"} default button \"OK\"' "
+                "-e 'text returned of result' 2>/dev/null\n"
+            )
+            return str(self._write_script(gui_script))
+
+    def get_sudo_shim_dir(self) -> str:
+        """Create a 0700 shim dir with a sudo wrapper that forwards to `/usr/bin/sudo -A` when SUDO_ASKPASS is set."""
+        if OS_KEY != "macos":
+            return ""
+        with self._lock:
+            d = self._ensure_dir()
+            shim = d / "sudo"
+            if not shim.exists():
+                shim.write_text(
+                    "#!/bin/bash\n"
+                    "if [ -n \"${SUDO_ASKPASS:-}\" ]; then\n"
+                    "  for a in \"$@\"; do\n"
+                    "    case \"$a\" in -A|-S|-n) exec /usr/bin/sudo \"$@\" ;; esac\n"
+                    "  done\n"
+                    "  exec /usr/bin/sudo -A \"$@\"\n"
+                    "fi\n"
+                    "exec /usr/bin/sudo \"$@\"\n",
+                    encoding="utf-8",
+                )
+                os.chmod(shim, 0o700)
+            return str(d)
+
+    def cleanup(self) -> None:
+        with self._lock:
+            self._password = None
+            if self._tmp_dir and self._tmp_dir.exists():
+                shutil.rmtree(self._tmp_dir, ignore_errors=True)
+            self._tmp_dir = None
+            self._askpass_path = None
+
+
+MAC_SUDO = MacSudoManager()
+
+
+# OS-specific Dock / Taskbar pin targets keyed by catalog item ID
+APP_PIN_TARGETS: dict[str, dict] = {
+    # Windows (.lnk candidates in Start Menu Programs or AUMID)
+    "win_vscode": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Visual Studio Code\Visual Studio Code.lnk"]},
+    "win_vscodium": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VSCodium\VSCodium.lnk"]},
+    "win_audacity": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Audacity.lnk"]},
+    "win_firefox": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Firefox.lnk", r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Mozilla Firefox.lnk"]},
+    "win_gimp": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\GIMP 3.lnk", r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\GIMP.lnk"]},
+    "win_krita": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Krita.lnk"]},
+    "win_libreoffice": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\LibreOffice\LibreOffice.lnk"]},
+    "win_mpv": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\mpv.lnk"]},
+    "win_obs": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\OBS Studio\OBS Studio (64bit).lnk", r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\OBS Studio\OBS Studio.lnk"]},
+    "win_pinta": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Pinta.lnk"]},
+    "win_signal": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Signal.lnk"]},
+    "win_teamviewer": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\TeamViewer.lnk"]},
+    "win_veracrypt": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VeraCrypt\VeraCrypt.lnk"]},
+    "win_vlc": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\VideoLAN\VLC media player.lnk"]},
+    "win_kate": {"win_lnk": [r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Kate\Kate.lnk", r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Kate.lnk"]},
+    # Linux (.desktop IDs)
+    "lin_vscode": {"desktop": ["code.desktop"]},
+    "lin_vscodium": {"desktop": ["codium.desktop"]},
+    "lin_audacity": {"desktop": ["audacity.desktop"]},
+    "lin_firefox": {"desktop": ["firefox.desktop"]},
+    "lin_gimp": {"desktop": ["gimp.desktop"]},
+    "lin_krita": {"desktop": ["org.kde.krita.desktop", "krita.desktop"]},
+    "lin_libreoffice": {"desktop": ["libreoffice-startcenter.desktop", "libreoffice-writer.desktop"]},
+    "lin_mpv": {"desktop": ["mpv.desktop"]},
+    "lin_obs": {"desktop": ["com.obsproject.Studio.desktop"]},
+    "lin_pinta": {"desktop": ["pinta.desktop"]},
+    "lin_signal": {"desktop": ["signal-desktop.desktop"]},
+    "lin_teamviewer": {"desktop": ["com.teamviewer.TeamViewer.desktop", "teamviewer.desktop"]},
+    "lin_veracrypt": {"desktop": ["veracrypt.desktop"]},
+    "lin_vlc": {"desktop": ["vlc.desktop"]},
+    "lin_kate": {"desktop": ["org.kde.kate.desktop", "kate.desktop"]},
+    "lin_blender": {"desktop": ["blender.desktop"]},
+    "lin_brave": {"desktop": ["brave-browser.desktop"]},
+    "lin_okular": {"desktop": ["org.kde.okular.desktop", "okularApplication_pdf.desktop"]},
+    "lin_filelight": {"desktop": ["org.kde.filelight.desktop"]},
+    # macOS (.app paths in /Applications)
+    "mac_alttab": {"mac_app": "/Applications/AltTab.app"},
+    "mac_vscode": {"mac_app": "/Applications/Visual Studio Code.app"},
+    "mac_vscodium": {"mac_app": "/Applications/VSCodium.app"},
+    "mac_audacity": {"mac_app": "/Applications/Audacity.app"},
+    "mac_firefox": {"mac_app": "/Applications/Firefox.app"},
+    "mac_gimp": {"mac_app": "/Applications/GIMP.app"},
+    "mac_krita": {"mac_app": "/Applications/krita.app"},
+    "mac_libreoffice": {"mac_app": "/Applications/LibreOffice.app"},
+    "mac_mpv": {"mac_app": "/Applications/mpv.app"},
+    "mac_obs": {"mac_app": "/Applications/OBS.app"},
+    "mac_pinta": {"mac_app": "/Applications/Pinta.app"},
+    "mac_signal": {"mac_app": "/Applications/Signal.app"},
+    "mac_teamviewer": {"mac_app": "/Applications/TeamViewer.app"},
+    "mac_veracrypt": {"mac_app": "/Applications/VeraCrypt.app"},
+    "mac_vlc": {"mac_app": "/Applications/VLC.app"},
+    "mac_kate": {"mac_app": "/Applications/kate.app"},
+}
 
 
 def ensure_logs_dir() -> Path:
@@ -154,7 +343,16 @@ def run_quick(cmd, timeout: int = 12, env=None) -> tuple[int, str, str]:
             "errors": "replace",
             "timeout": timeout,
         }
-        if env is not None:
+        if OS_KEY == "macos" and MAC_SUDO.is_cached():
+            run_env = (env or os.environ).copy()
+            run_env["SUDO_ASKPASS"] = MAC_SUDO.get_askpass_path()
+            shim_dir = MAC_SUDO.get_sudo_shim_dir()
+            if shim_dir and shim_dir not in run_env.get("PATH", ""):
+                run_env["PATH"] = f"{shim_dir}:{run_env.get('PATH', '')}"
+            kwargs["env"] = run_env
+            if isinstance(cmd, list) and cmd and cmd[0] == "sudo" and not any(f in cmd for f in ("-A", "-S", "-n")):
+                cmd = ["/usr/bin/sudo", "-A"] + cmd[1:]
+        elif env is not None:
             kwargs["env"] = env
         if OS_KEY == "windows":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -333,6 +531,7 @@ def get_system_info() -> dict:
         "pkg_mgr": pkg_mgr,
         "repo_root": str(REPO_ROOT),
         "app_version": APP_VERSION,
+        "macos_sudo_cached": MAC_SUDO.is_cached() if OS_KEY == "macos" else True,
         "warnings": warnings,
     }
 
@@ -510,6 +709,7 @@ def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
             "command_preview": command_preview,
             "status_detail": status_detail or ("Installed" if installed else "Not installed"),
             "reboot_hint": reboot_hint,
+            "pinnable": item_id in APP_PIN_TARGETS,
             "_exec": exec_spec,
         })
 
@@ -1225,6 +1425,14 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "current_state": show_hidden,
                 "supports_user_override": True,
             },
+            {
+                "id": "pin_terminal_dock",
+                "name": "Pin Terminal / CMD to Taskbar",
+                "description": "Adds Windows Terminal & Command Prompt to the Taskbar layout for new/all users.",
+                "default_enabled": True,
+                "current_state": Path(r"C:\Users\Default\AppData\Local\Microsoft\Windows\Shell\LayoutModification.xml").exists(),
+                "supports_user_override": True,
+            },
         ])
     elif OS_KEY == "linux":
         switcher_ok = Path("/etc/dconf/db/local.d/00-windows-alt-tab").exists() or Path("/etc/xdg/kwinrc").exists()
@@ -1234,6 +1442,14 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
             "description": "Switches individual windows with Alt+Tab (GNOME switch-windows / KDE KWin thumbnail_grid). System-wide default, overridable per user.",
             "default_enabled": True,
             "current_state": switcher_ok,
+            "supports_user_override": True,
+        })
+        tweaks.append({
+            "id": "pin_terminal_dock",
+            "name": "Pin Terminal to Taskbar / Dock",
+            "description": "Pins Konsole (KDE) or GNOME Terminal/Console to the panel/dock for all users.",
+            "default_enabled": True,
+            "current_state": False,
             "supports_user_override": True,
         })
         if "kde" in sys_info.get("desktop", "").lower() or shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5"):
@@ -1248,6 +1464,7 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
     elif OS_KEY == "macos":
         rc_sc, out_sc, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection"])
         rc_mb, out_mb, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar"])
+        rc_dk, out_dk, _ = run_quick(["defaults", "read", "com.apple.dock", "persistent-apps"])
         tweaks.extend([
             {
                 "id": "mac_scroll_windows",
@@ -1263,6 +1480,14 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "description": "Automatically hides the top menu bar on desktop & full screen globally, overridable per user.",
                 "default_enabled": True,
                 "current_state": (rc_mb == 0 and out_mb.strip() == "1"),
+                "supports_user_override": True,
+            },
+            {
+                "id": "pin_terminal_dock",
+                "name": "Pin Terminal to Dock",
+                "description": "Adds /System/Applications/Utilities/Terminal.app to the macOS Dock for all users.",
+                "default_enabled": True,
+                "current_state": (rc_dk == 0 and "Terminal.app" in out_dk),
                 "supports_user_override": True,
             },
         ])
@@ -1673,6 +1898,10 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             "_exec": {"type": "apply_system_tweaks", "tweaks": dict(system_tweaks)},
         })
 
+    # Build payload fields for pins & default terminal directory
+    pinned_ids = [pid for pid in (payload.get("pinned_ids") or []) if pid in APP_PIN_TARGETS]
+    terminal_default_dir = (payload.get("terminal_default_dir") or "").strip()
+
     # 3. System Settings -> Base Dev -> IDE -> Day-to-Day (ordered cleanly)
     category_order = ["system_settings", "base_dev", "ide", "day_to_day"]
     for cat in category_order:
@@ -1688,6 +1917,43 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "reboot_hint": item.get("reboot_hint", False),
                     "_exec": item["_exec"],
                 })
+
+    # 3b. Pin Selected Single Apps (+ Terminal if enabled in system tweaks) to Dock / Taskbar AFTER installs finish
+    include_terminal_pin = bool(apply_system_tweaks and system_tweaks.get("pin_terminal_dock"))
+    if pinned_ids or include_terminal_pin:
+        cat_names = {i["id"]: i["name"] for i in catalog_items}
+        labels = (["Terminal / CMD"] if include_terminal_pin else []) + [cat_names.get(pid, pid) for pid in pinned_ids]
+        dock_label = "Dock" if OS_KEY == "macos" else "Taskbar"
+        steps.append({
+            "id": "pin_apps_dock",
+            "title": f"Pin {len(labels)} App(s) to {dock_label} ({', '.join(labels[:4])}{'…' if len(labels) > 4 else ''})",
+            "category": "system_settings",
+            "target": "System (All Users)",
+            "mode": "Immediate",
+            "command_preview": f"Pin to {dock_label}: {', '.join(labels)}",
+            "_exec": {
+                "type": "pin_apps_dock",
+                "pinned_ids": pinned_ids,
+                "include_terminal": include_terminal_pin,
+                "users": [{"username": u["username"], "home": u.get("home", "")} for u in users],
+            },
+        })
+
+    # 3c. Default Starting Folder for Terminal / CMD (Dev Tweak)
+    if terminal_default_dir:
+        steps.append({
+            "id": "apply_terminal_default_dir",
+            "title": f"Set Default Terminal / CMD Folder ({terminal_default_dir})",
+            "category": "base_dev",
+            "target": "System (All Users)",
+            "mode": "Immediate",
+            "command_preview": f"Configure interactive terminal/CMD default starting directory -> {terminal_default_dir}",
+            "_exec": {
+                "type": "apply_terminal_default_dir",
+                "directory": terminal_default_dir,
+                "users": [{"username": u["username"], "home": u.get("home", "")} for u in users],
+            },
+        })
 
     # 4. Per-User Scripts, Wallpaper & Per-User Tweak Overrides
     user_map = {u["username"]: u for u in users}
@@ -1820,6 +2086,8 @@ class JobRunner:
         self.power_countdown: dict | None = None
         self._power_cancel_event = threading.Event()
         self._sys_meta: dict = {}
+        self.finished_at: int | None = None
+        self.total_duration_s: float | None = None
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=500)
@@ -1943,6 +2211,8 @@ class JobRunner:
                 "post_action": self.post_action,
                 "power_only_on_success": self.power_only_on_success,
                 "power_countdown": self.power_countdown,
+                "finished_at": self.finished_at,
+                "total_duration_s": self.total_duration_s,
             }
 
     def start_plan(
@@ -1964,6 +2234,8 @@ class JobRunner:
             self.running = True
             self.cancel_requested = False
             self.power_countdown = None
+            self.finished_at = None
+            self.total_duration_s = None
             self._power_cancel_event.clear()
             self._sys_meta = dict(sys_info or {})
             self.logs = []
@@ -2019,6 +2291,15 @@ class JobRunner:
             run_env["HOMEBREW_NO_ENV_HINTS"] = "1"
             run_env["NONINTERACTIVE"] = "1"
             run_env["HOMEBREW_FORCE_BREWED_CURL"] = "1"
+            askpass = MAC_SUDO.get_askpass_path()
+            if askpass:
+                run_env["SUDO_ASKPASS"] = askpass
+                shim_dir = MAC_SUDO.get_sudo_shim_dir()
+                if shim_dir and shim_dir not in run_env.get("PATH", ""):
+                    run_env["PATH"] = f"{shim_dir}:{run_env.get('PATH', '')}"
+                # Ensure direct `sudo ...` invocations in subcommands use -A when SUDO_ASKPASS is set
+                if isinstance(cmd, list) and cmd and cmd[0] == "sudo" and not any(f in cmd for f in ("-A", "-S", "-n")):
+                    cmd = ["/usr/bin/sudo", "-A"] + cmd[1:]
         elif OS_KEY == "linux":
             run_env["DEBIAN_FRONTEND"] = "noninteractive"
 
@@ -2265,6 +2546,12 @@ echo "Snap completely removed and blocked."
         if stype == "apply_system_tweaks":
             return self._execute_system_tweaks(spec.get("tweaks") or {}, sid)
 
+        if stype == "pin_apps_dock":
+            return self._execute_pin_apps_dock(spec, sid)
+
+        if stype == "apply_terminal_default_dir":
+            return self._execute_terminal_default_dir(spec, sid)
+
         if stype == "lin_user_task":
             uname = spec["username"]
             task = spec["task"]
@@ -2384,6 +2671,8 @@ echo "Wallpaper saved and applied for {uname}: $DEST"
                     fs_v = "false" if enabled else "true"
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "_HIHideMenuBar", "-bool", hide_v], sid) or rc
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleMenuBarVisibleInFullscreen", "-bool", fs_v], sid) or rc
+                elif tid == "pin_terminal_dock" and enabled:
+                    rc = self._execute_pin_apps_dock({"pinned_ids": [], "include_terminal": True, "users": [{"username": uname, "home": spec.get("home", "")}]}, sid) or rc
             return rc
 
         if stype == "win_user_tasks":
@@ -2391,6 +2680,304 @@ echo "Wallpaper saved and applied for {uname}: $DEST"
 
         self.log(f"Unknown execution type: {stype}", sid)
         return 1
+
+    def _execute_pin_apps_dock(self, spec: dict, sid: str) -> int:
+        """Pin selected single apps (and optionally Terminal/CMD) to Dock (macOS) or Taskbar (Windows/Linux)."""
+        pinned_ids = spec.get("pinned_ids") or []
+        include_terminal = bool(spec.get("include_terminal", False))
+        target_users = spec.get("users") or []
+
+        if OS_KEY == "macos":
+            apps: list[str] = []
+            if include_terminal:
+                apps.append("/System/Applications/Utilities/Terminal.app")
+            for pid in pinned_ids:
+                app_p = (APP_PIN_TARGETS.get(pid) or {}).get("mac_app")
+                if app_p and app_p not in apps:
+                    apps.append(app_p)
+            if not apps:
+                return 0
+            usernames = [u["username"] for u in target_users if u.get("username")]
+            if not usernames:
+                usernames = [os.environ.get("SUDO_USER") or os.environ.get("USER") or ""]
+            apps_json = json.dumps(apps)
+            users_json = json.dumps([u for u in usernames if u])
+            py_dock = r"""
+import json, os, subprocess, sys
+apps = json.loads(os.environ["CROSSOS_PIN_APPS"])
+users = json.loads(os.environ["CROSSOS_PIN_USERS"])
+curr = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+for uname in users:
+    prefix = [] if uname == curr else ["sudo", "-A", "-H", "-u", uname]
+    cur_out = subprocess.run(prefix + ["defaults", "read", "com.apple.dock", "persistent-apps"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+    changed = False
+    for app_path in apps:
+        if not os.path.exists(app_path):
+            print(f"Skipping missing app bundle: {app_path}")
+            continue
+        if app_path in cur_out or os.path.basename(app_path) in cur_out:
+            print(f"Already in Dock for {uname}: {os.path.basename(app_path)}")
+            continue
+        entry = f"<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>{app_path}</string><key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>"
+        r = subprocess.run(prefix + ["defaults", "write", "com.apple.dock", "persistent-apps", "-array-add", entry])
+        if r.returncode == 0:
+            print(f"Pinned to Dock for {uname}: {os.path.basename(app_path)}")
+            changed = True
+    if changed and uname == curr:
+        subprocess.run(["killall", "Dock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+"""
+            return self._run_subprocess(
+                [sys.executable, "-c", py_dock],
+                sid,
+                env={"CROSSOS_PIN_APPS": apps_json, "CROSSOS_PIN_USERS": users_json},
+            )
+
+        if OS_KEY == "linux":
+            desktop_candidates: list[list[str]] = []
+            if include_terminal:
+                desktop_candidates.append(["org.kde.konsole.desktop", "org.gnome.Terminal.desktop", "org.gnome.Console.desktop"])
+            for pid in pinned_ids:
+                cands = (APP_PIN_TARGETS.get(pid) or {}).get("desktop") or []
+                if cands:
+                    desktop_candidates.append(cands)
+            resolved: list[str] = []
+            search_dirs = [Path("/usr/share/applications"), Path("/usr/local/share/applications")]
+            for cands in desktop_candidates:
+                picked = None
+                for c in cands:
+                    if any((d / c).exists() for d in search_dirs):
+                        picked = c
+                        break
+                resolved.append(picked or cands[0])
+            if not resolved:
+                return 0
+            usernames = [u["username"] for u in target_users if u.get("username")]
+            cmd = r"""
+import json, os, re, shutil, subprocess
+from pathlib import Path
+ids = json.loads(os.environ["CROSSOS_PIN_DESKTOP"])
+users = json.loads(os.environ["CROSSOS_PIN_USERS"])
+# 1. GNOME favorite-apps (dconf local.d + existing users)
+if shutil.which("gsettings") or Path("/usr/share/gnome-shell").exists():
+    for u in users:
+        p = subprocess.run(["sudo", "-H", "-u", u, "dbus-launch", "gsettings", "get", "org.gnome.shell", "favorite-apps"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        cur = re.findall(r"'([^']+)'", p.stdout) if p.returncode == 0 else []
+        merged = list(cur)
+        for did in ids:
+            if did not in merged:
+                merged.append(did)
+        arr = "[" + ", ".join(f"'{x}'" for x in merged) + "]"
+        subprocess.run(["sudo", "-H", "-u", u, "dbus-launch", "gsettings", "set", "org.gnome.shell", "favorite-apps", arr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"Updated GNOME dock favorites for {u}: {', '.join(ids)}")
+# 2. KDE Plasma Task Manager launchers
+qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+if qdbus:
+    add_list = json.dumps([f"applications:{x}" for x in ids])
+    js = f'''
+var toAdd = {add_list};
+panels().forEach(function(p) {{
+  p.widgets().forEach(function(w) {{
+    if (w.type.indexOf("taskmanager") !== -1) {{
+      w.currentConfigGroup = ["General"];
+      var cur = String(w.readConfig("launchers", "")).split(",").filter(function(s){{return s.length>0;}});
+      toAdd.forEach(function(item){{ if (cur.indexOf(item) === -1) cur.push(item); }});
+      w.writeConfig("launchers", cur.join(","));
+    }}
+  }});
+}});
+'''
+    curr = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+    if curr and curr != "root":
+        subprocess.run(["sudo", "-H", "-u", curr, qdbus, "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"Updated KDE Plasma taskbar launchers for {curr}: {', '.join(ids)}")
+"""
+            return self._run_subprocess(
+                [sys.executable, "-c", cmd],
+                sid,
+                env={"CROSSOS_PIN_DESKTOP": json.dumps(resolved), "CROSSOS_PIN_USERS": json.dumps(usernames)},
+            )
+
+        if OS_KEY == "windows":
+            # Build clean, comment-free UTF-8 LayoutModification.xml for C:\Users\Default\AppData\Local\Microsoft\Windows\Shell
+            pin_nodes: list[str] = []
+            if include_terminal:
+                pin_nodes.append('        <taskbar:UWA AppUserModelID="Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"/>')
+                cmd_lnk = r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\System Tools\Command Prompt.lnk"
+                pin_nodes.append(f'        <taskbar:DesktopApp DesktopApplicationLinkPath="{cmd_lnk}"/>')
+            for pid in pinned_ids:
+                cands = (APP_PIN_TARGETS.get(pid) or {}).get("win_lnk") or []
+                chosen = next((c for c in cands if os.path.exists(c)), cands[0] if cands else "")
+                if chosen:
+                    pin_nodes.append(f'        <taskbar:DesktopApp DesktopApplicationLinkPath="{chosen}"/>')
+            if not pin_nodes:
+                return 0
+            xml_content = (
+                '<?xml version="1.0" encoding="utf-8"?>\r\n'
+                '<LayoutModificationTemplate\r\n'
+                '    xmlns="http://schemas.microsoft.com/Start/2014/LayoutModification"\r\n'
+                '    xmlns:defaultlayout="http://schemas.microsoft.com/Start/2014/FullDefaultLayout"\r\n'
+                '    xmlns:start="http://schemas.microsoft.com/Start/2014/StartLayout"\r\n'
+                '    xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"\r\n'
+                '    Version="1">\r\n'
+                '  <CustomTaskbarLayoutCollection>\r\n'
+                '    <defaultlayout:TaskbarLayout>\r\n'
+                '      <taskbar:TaskbarPinList>\r\n'
+                + "\r\n".join(pin_nodes) + "\r\n"
+                '      </taskbar:TaskbarPinList>\r\n'
+                '    </defaultlayout:TaskbarLayout>\r\n'
+                '  </CustomTaskbarLayoutCollection>\r\n'
+                '</LayoutModificationTemplate>\r\n'
+            )
+            shell_dir = Path(r"C:\Users\Default\AppData\Local\Microsoft\Windows\Shell")
+            shell_dir.mkdir(parents=True, exist_ok=True)
+            xml_path = shell_dir / "LayoutModification.xml"
+            xml_path.write_text(xml_content, encoding="utf-8")
+            self.log(f"Wrote Windows 11 Default User taskbar pin layout ({len(pin_nodes)} pin(s)) to {xml_path}", sid)
+            return 0
+        return 0
+
+    def _execute_terminal_default_dir(self, spec: dict, sid: str) -> int:
+        """Configure default interactive Terminal / CMD starting directory safely (never breaks non-interactive scripts)."""
+        target_dir = (spec.get("directory") or "").strip()
+        target_users = spec.get("users") or []
+        if not target_dir:
+            return 0
+
+        if OS_KEY == "windows":
+            ps = r"""
+$dir = $env:CROSSOS_TERM_DIR
+if (-not (Test-Path $dir)) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    icacls $dir /grant "*S-1-5-32-545:(OI)(CI)(M)" 2>$null | Out-Null
+}
+Write-Host ("Ensured terminal default folder exists: " + $dir)
+
+# 1. Update Windows Terminal settings.json for current user and existing local profiles
+$profiles = @($env:USERPROFILE)
+Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special -and $_.LocalPath } | ForEach-Object { $profiles += $_.LocalPath }
+$profiles = $profiles | Select-Object -Unique
+
+foreach ($prof in $profiles) {
+    $wtPaths = @(
+        (Join-Path $prof "AppData\Local\Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"),
+        (Join-Path $prof "AppData\Local\Microsoft\Windows Terminal\settings.json")
+    )
+    foreach ($wt in $wtPaths) {
+        if (Test-Path $wt) {
+            try {
+                $json = Get-Content $wt -Raw | ConvertFrom-Json
+                if (-not $json.profiles) { $json | Add-Member -NotePropertyName profiles -NotePropertyValue ([PSCustomObject]@{}) -Force }
+                if (-not $json.profiles.defaults) { $json.profiles | Add-Member -NotePropertyName defaults -NotePropertyValue ([PSCustomObject]@{}) -Force }
+                $json.profiles.defaults | Add-Member -NotePropertyName startingDirectory -NotePropertyValue $dir -Force
+                $json | ConvertTo-Json -Depth 12 | Set-Content -Path $wt -Encoding UTF8
+                Write-Host ("Updated Windows Terminal startingDirectory in: " + $wt)
+            } catch {
+                Write-Host ("Warning: Could not update " + $wt + ": " + $_)
+            }
+        }
+    }
+    # 2. Update Command Prompt.lnk WorkingDirectory (safe: never breaks batch scripts via Command Processor AutoRun)
+    $cmdLnk = Join-Path $prof "AppData\Roaming\Microsoft\Windows\Start Menu\Programs\System Tools\Command Prompt.lnk"
+    if (Test-Path $cmdLnk) {
+        try {
+            $ws = New-Object -ComObject WScript.Shell
+            $sc = $ws.CreateShortcut($cmdLnk)
+            $sc.WorkingDirectory = $dir
+            $sc.Save()
+            Write-Host ("Updated Command Prompt shortcut WorkingDirectory: " + $cmdLnk)
+        } catch {}
+    }
+    # 3. Interactive PowerShell profile starting directory (only redirects from $HOME or System32)
+    foreach ($psRel in @("Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1", "Documents\PowerShell\Microsoft.PowerShell_profile.ps1")) {
+        $pf = Join-Path $prof $psRel
+        $pdir = Split-Path $pf -Parent
+        if (Test-Path (Split-Path $pdir -Parent)) {
+            if (-not (Test-Path $pdir)) { New-Item -ItemType Directory -Path $pdir -Force | Out-Null }
+            $marker = "# CrossOS default terminal folder"
+            $line = "$marker`r`nif (`$Host.Name -eq 'ConsoleHost' -and (`$PWD.Path -eq `$HOME -or `$PWD.Path -ieq 'C:\Windows\System32') -and (Test-Path '$dir')) { Set-Location '$dir' }"
+            $existing = if (Test-Path $pf) { Get-Content $pf -Raw } else { "" }
+            if ($existing -notmatch [regex]::Escape($marker)) {
+                Add-Content -Path $pf -Value ("`r`n" + $line + "`r`n") -Encoding UTF8
+            }
+        }
+    }
+}
+Write-Host "Default Terminal / CMD folder configuration complete."
+"""
+            return self._run_subprocess(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                sid,
+                env={"CROSSOS_TERM_DIR": target_dir},
+            )
+
+        # Linux & macOS
+        usernames = [{"username": u["username"], "home": u.get("home", "")} for u in target_users if u.get("username")]
+        py_shell = r"""
+import json, os, re, shutil, subprocess
+from pathlib import Path
+
+raw_dir = os.environ["CROSSOS_TERM_DIR"].strip()
+users = json.loads(os.environ["CROSSOS_TERM_USERS"])
+os_key = os.environ["CROSSOS_OS_KEY"]
+
+BEGIN = "# >>> CrossOS default terminal folder >>>"
+END = "# <<< CrossOS default terminal folder <<<"
+
+def update_rc(rc_path: Path, block: str, uname: str | None = None):
+    rc_path.parent.mkdir(parents=True, exist_ok=True)
+    text = rc_path.read_text(encoding="utf-8", errors="replace") if rc_path.exists() else ""
+    pattern = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
+    if pattern.search(text):
+        new_text = pattern.sub(block, text)
+    else:
+        sep = "\n" if text and not text.endswith("\n") else ""
+        new_text = text + sep + "\n" + block + "\n"
+    rc_path.write_text(new_text, encoding="utf-8")
+    if uname:
+        subprocess.run(["chown", uname, str(rc_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+if os_key == "linux":
+    # Update /etc/skel/.bashrc for future users
+    skel_block = f'{BEGIN}\n[[ $- == *i* ]] && [ "$PWD" = "$HOME" ] && {{ _d="{raw_dir}"; _d="${{_d/#\\~/$HOME}}"; [ -d "$_d" ] && cd "$_d"; }}\n{END}'
+    if Path("/etc/skel").is_dir():
+        update_rc(Path("/etc/skel/.bashrc"), skel_block)
+    for u in users:
+        uname, home = u["username"], u.get("home") or f"/home/{u['username']}"
+        resolved = raw_dir.replace("~", home, 1) if raw_dir.startswith("~") else raw_dir
+        Path(resolved).mkdir(parents=True, exist_ok=True)
+        if resolved.startswith(home):
+            subprocess.run(["chown", "-R", f"{uname}:{uname}", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(["chmod", "0777", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        block = f'{BEGIN}\n[[ $- == *i* ]] && [ "$PWD" = "$HOME" ] && [ -d "{resolved}" ] && cd "{resolved}"\n{END}'
+        update_rc(Path(home) / ".bashrc", block, uname)
+        if (Path(home) / ".zshrc").exists():
+            update_rc(Path(home) / ".zshrc", block, uname)
+        print(f"Configured default terminal folder for {uname} -> {resolved}")
+else:
+    # macOS (zsh default shell)
+    for u in users:
+        uname, home = u["username"], u.get("home") or f"/Users/{u['username']}"
+        resolved = raw_dir.replace("~", home, 1) if raw_dir.startswith("~") else raw_dir
+        subprocess.run(["sudo", "-A", "mkdir", "-p", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if resolved.startswith(home):
+            subprocess.run(["sudo", "-A", "chown", f"{uname}:staff", resolved], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        block = f'{BEGIN}\n[[ -o interactive ]] && [[ "$PWD" == "$HOME" ]] && [ -d "{resolved}" ] && cd "{resolved}"\n{END}'
+        rc = Path(home) / ".zshrc"
+        cur = ""
+        if rc.exists():
+            cur = rc.read_text(encoding="utf-8", errors="replace")
+        pattern = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
+        new_text = pattern.sub(block, cur) if pattern.search(cur) else (cur + ("\n" if cur and not cur.endswith("\n") else "") + "\n" + block + "\n")
+        subprocess.run(["sudo", "-A", "tee", str(rc)], input=new_text, text=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["sudo", "-A", "chown", f"{uname}:staff", str(rc)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"Configured default macOS Terminal folder for {uname} -> {resolved}")
+"""
+        return self._run_subprocess(
+            [sys.executable, "-c", py_shell],
+            sid,
+            env={"CROSSOS_TERM_DIR": target_dir, "CROSSOS_TERM_USERS": json.dumps(usernames), "CROSSOS_OS_KEY": OS_KEY},
+        )
 
     def _win_tweak_reg_commands(self, root_key: str, tweaks: dict) -> list[str]:
         """Generate Windows registry commands for Explorer & OS tweaks against a given hive root (e.g. HKCU or HKU\\TempHive)."""
@@ -2715,6 +3302,8 @@ if ($sid -and (Test-Path ("Registry::HKEY_USERS\\" + $sid))) {{
 
             with self._lock:
                 self.running = False
+                self.total_duration_s = total_s
+                self.finished_at = int(time.time() * 1000)
                 action = self.post_action
                 only_ok = self.power_only_on_success
                 was_cancelled = self.cancel_requested
@@ -2996,6 +3585,12 @@ def make_handler(state: CrossOSState):
                 self._send_json({"ok": True})
                 return
 
+            if route == "/api/macos/sudo-auth":
+                ok, msg = MAC_SUDO.set_password(body.get("password", ""), verify=True)
+                state.sys_info["macos_sudo_cached"] = MAC_SUDO.is_cached()
+                self._send_json({"ok": ok, "message": msg, "macos_sudo_cached": MAC_SUDO.is_cached()}, status=200 if ok else 400)
+                return
+
             if route == "/api/users/create":
                 ok, msg = create_user_now(
                     body.get("username", ""),
@@ -3068,7 +3663,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="CrossOS Setup Central Web App")
     parser.add_argument("--port", type=int, default=0, help="Port to bind on 127.0.0.1 (0 = auto)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser")
+    parser.add_argument("--mac-askpass-file", type=str, default="", help="Internal one-time 0600 file for macOS SUDO_ASKPASS")
     args = parser.parse_args()
+
+    if args.mac_askpass_file:
+        MAC_SUDO.load_from_file(args.mac_askpass_file)
 
     if not (APP_DIR / "index.html").exists():
         print(f"Error: Web UI files not found at {APP_DIR}", file=sys.stderr)

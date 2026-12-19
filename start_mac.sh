@@ -53,9 +53,36 @@ else
     APP_ROOT="$TARGET_DIR"
 fi
 
-# Cache sudo credentials once so privileged settings and user management run smoothly
-echo "CrossOS Setup: Caching admin credentials for privileged macOS steps..."
-sudo -v
+# Authenticate once for silent sudo & Homebrew .pkg casks (TeamViewer, VeraCrypt/FUSE-T, etc.).
+# Password is passed via a 0600 one-time temp file that crossos_app.py reads into RAM and deletes immediately.
+ASKPASS_ARGS=()
+if [ -t 0 ]; then
+    echo "CrossOS Setup: Enter your macOS admin password once for fully unattended installs (TeamViewer, VeraCrypt/FUSE-T, system tweaks):"
+    for _attempt in 1 2 3; do
+        read -r -s -p "Admin password: " ADMIN_PASS
+        echo ""
+        if [ -z "$ADMIN_PASS" ]; then
+            echo "Skipped — you can also unlock admin installs inside the web UI."
+            break
+        fi
+        if printf '%s\n' "$ADMIN_PASS" | sudo -S -v 2>/dev/null; then
+            TMP_DIR="$(umask 077 && mktemp -d /tmp/crossos_auth.XXXXXX)"
+            PASS_FILE="$TMP_DIR/pass"
+            umask 077
+            printf '%s' "$ADMIN_PASS" > "$PASS_FILE"
+            chmod 600 "$PASS_FILE"
+            unset ADMIN_PASS
+            ASKPASS_ARGS=(--mac-askpass-file "$PASS_FILE")
+            echo "Admin authentication cached for unattended installs."
+            break
+        else
+            echo "Incorrect password, please try again."
+        fi
+    done
+    unset ADMIN_PASS
+else
+    sudo -v || true
+fi
 
 echo "CrossOS Setup: Launching Control Center..."
-exec python3 "$APP_ROOT/crossos_app.py" "$@"
+exec python3 "$APP_ROOT/crossos_app.py" "${ASKPASS_ARGS[@]}" "$@"
