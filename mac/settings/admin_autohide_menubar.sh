@@ -5,6 +5,7 @@
 # 1. Set system-wide defaults (applies to newly created users and users without per-user overrides)
 sudo defaults write /Library/Preferences/.GlobalPreferences _HIHideMenuBar -bool true
 sudo defaults write /Library/Preferences/.GlobalPreferences AppleMenuBarVisibleInFullscreen -bool false
+sudo chmod 0644 /Library/Preferences/.GlobalPreferences.plist 2>/dev/null || true
 
 # 2. Apply to all existing local user accounts (UID >= 500)
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 500 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do

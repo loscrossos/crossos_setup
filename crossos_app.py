@@ -37,7 +37,7 @@ import tarfile
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
@@ -1134,32 +1134,33 @@ def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
         lin = REPO_ROOT / "lin"
 
         # --- System Settings ---
+        sleep_ok = False
+        sudo_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        u_home = Path(f"/home/{sudo_u}") if sudo_u and sudo_u != "root" else Path.home()
+        for cfg_rel, needle in ((".config/powerdevilrc", "28800"), (".config/powermanagementprofilesrc", "28800000")):
+            p_cfg = u_home / cfg_rel
+            if p_cfg.is_file():
+                try:
+                    if needle in p_cfg.read_text(encoding="utf-8", errors="ignore"):
+                        sleep_ok = True
+                except OSError:
+                    pass
+        if not sleep_ok and shutil.which("gsettings") and sudo_u:
+            rc_gs, out_gs, _ = run_quick(["sudo", "-H", "-u", sudo_u, "gsettings", "get", "org.gnome.settings-daemon.plugins.power", "sleep-inactive-ac-timeout"], timeout=4)
+            if rc_gs == 0 and "28800" in out_gs:
+                sleep_ok = True
         add(
             "lin_sleeptime",
             "Extended Sleep Settings (8h AC)",
             "system_settings",
             "Configures 8-hour sleep timeout so long builds and AI jobs do not suspend overnight.",
-            installed=False,
+            installed=sleep_ok,
             recommended=True,
             presets=["ai_dev", "desktop"],
             est_mb=0,
             command_preview=str(lin / "installers" / "linux_setup_sleeptime.sh"),
             exec_spec={"type": "script", "path": str(lin / "installers" / "linux_setup_sleeptime.sh")},
-            status_detail="Configurable setting",
-        )
-
-        switcher_ok = Path("/etc/dconf/db/local.d/00-windows-alt-tab").exists() or Path("/etc/xdg/kwinrc").exists()
-        add(
-            "lin_win_switcher",
-            "Windows-Style Alt+Tab Task Switcher (All Users)",
-            "system_settings",
-            "Enables Windows-style window switching by default for all existing and future users (GNOME dconf + KDE Plasma thumbnail grid).",
-            installed=switcher_ok,
-            recommended=True,
-            presets=["ai_dev", "desktop"],
-            est_mb=0,
-            command_preview=str(lin / "settings" / "admin_set_windows_taskswitcher.sh"),
-            exec_spec={"type": "script", "path": str(lin / "settings" / "admin_set_windows_taskswitcher.sh")},
+            status_detail="Enabled (8h AC)" if sleep_ok else "Not configured",
         )
 
         add(
@@ -1371,36 +1372,6 @@ def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
             status_detail="Enabled (AC sleep 480m / display 30m)" if pm_sleep_ok else "Not configured",
         )
 
-        sc_ok, sc_detail = _detect_mac_pref_all_users("NSGlobalDomain", "com.apple.swipescrolldirection", {"0", "false"}, check_global=True)
-        add(
-            "mac_scroll",
-            "Windows-Style Mouse Scroll Direction (All Users)",
-            "system_settings",
-            "Disables macOS 'Natural' scrolling globally for all existing and future users.",
-            installed=sc_ok,
-            recommended=True,
-            presets=["ai_dev", "desktop"],
-            est_mb=0,
-            command_preview=str(mac / "settings" / "admin_mouse_scroll_windows.sh"),
-            exec_spec={"type": "script", "path": str(mac / "settings" / "admin_mouse_scroll_windows.sh")},
-            status_detail=sc_detail,
-        )
-
-        mb_ok, mb_detail = _detect_mac_pref_all_users("NSGlobalDomain", "_HIHideMenuBar", {"1", "true"}, check_global=True)
-        add(
-            "mac_menubar",
-            "Auto-Hide Top Menu Bar (All Users)",
-            "system_settings",
-            "Sets the macOS top menu bar to auto-hide (Desktop & Full Screen) globally for all users.",
-            installed=mb_ok,
-            recommended=True,
-            presets=["ai_dev", "desktop"],
-            est_mb=0,
-            command_preview=str(mac / "settings" / "admin_autohide_menubar.sh"),
-            exec_spec={"type": "script", "path": str(mac / "settings" / "admin_autohide_menubar.sh")},
-            status_detail=mb_detail,
-        )
-
         add(
             "mac_alttab",
             "AltTab Windows-Style Window Switcher (All Users)",
@@ -1554,8 +1525,21 @@ def _detect_mac_pref_all_users(domain: str, key: str, expected_values: set[str],
     missing: list[str] = []
     checked = 0
 
+    can_sudo_silent = MAC_SUDO.is_cached() or (os.geteuid() == 0)
+    if not can_sudo_silent:
+        rc_sn, _, _ = run_quick(["/usr/bin/sudo", "-n", "true"], timeout=3)
+        can_sudo_silent = (rc_sn == 0)
+
     if check_global:
         rc_g, out_g, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", key], timeout=4)
+        # Fallback: `sudo defaults write /Library/Preferences/.GlobalPreferences` historically created 0600 root-only plists
+        if (rc_g != 0 or not out_g.strip()) and can_sudo_silent:
+            g_cmd = (
+                ["defaults", "read", "/Library/Preferences/.GlobalPreferences", key]
+                if os.geteuid() == 0
+                else (["sudo", "defaults", "read", "/Library/Preferences/.GlobalPreferences", key] if MAC_SUDO.is_cached() else ["/usr/bin/sudo", "-n", "defaults", "read", "/Library/Preferences/.GlobalPreferences", key])
+            )
+            rc_g, out_g, _ = run_quick(g_cmd, timeout=4)
         checked += 1
         if rc_g != 0 or out_g.strip().lower() not in expected_lower:
             missing.append("system default")
@@ -1577,11 +1561,6 @@ def _detect_mac_pref_all_users(domain: str, key: str, expected_values: set[str],
                 uname, uid = parts[0], int(parts[1])
                 if uid >= 501 and uname != "nobody" and not uname.startswith("_") and uname != curr_user:
                     other_users.append(uname)
-
-    can_sudo_silent = MAC_SUDO.is_cached() or (os.geteuid() == 0)
-    if not can_sudo_silent and other_users:
-        rc_sn, _, _ = run_quick(["/usr/bin/sudo", "-n", "true"], timeout=3)
-        can_sudo_silent = (rc_sn == 0)
 
     if can_sudo_silent:
         for uname in other_users:
@@ -3901,6 +3880,7 @@ done
                 else:
                     cmd = """
 sudo defaults write /Library/Preferences/.GlobalPreferences com.apple.swipescrolldirection -bool true
+sudo chmod 0644 /Library/Preferences/.GlobalPreferences.plist 2>/dev/null || true
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
     sudo -H -u "$user" defaults write NSGlobalDomain com.apple.swipescrolldirection -bool true
     sudo killall -u "$user" cfprefsd 2>/dev/null || true
@@ -3914,6 +3894,7 @@ done
                 else:
                     cmd = """
 sudo defaults write /Library/Preferences/.GlobalPreferences _HIHideMenuBar -bool false
+sudo chmod 0644 /Library/Preferences/.GlobalPreferences.plist 2>/dev/null || true
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
     sudo -H -u "$user" defaults write NSGlobalDomain _HIHideMenuBar -bool false
     sudo killall -u "$user" cfprefsd 2>/dev/null || true
@@ -3926,6 +3907,7 @@ done
                 view = "Nlsv" if enabled else "icnv"
                 cmd = f"""
 sudo defaults write /Library/Preferences/.GlobalPreferences AppleShowAllExtensions -bool {bval}
+sudo chmod 0644 /Library/Preferences/.GlobalPreferences.plist 2>/dev/null || true
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {{print $1}}'); do
     sudo -H -u "$user" defaults write com.apple.finder FXPreferredViewStyle -string "{view}"
     sudo -H -u "$user" defaults write com.apple.finder _FXSortFoldersFirst -bool {bval}
@@ -3944,6 +3926,7 @@ echo "Applied macOS Finder Expandable List view, Folders-on-Top, Path Bar, Statu
                 if enabled:
                     cmd = """
 sudo defaults write /Library/Preferences/.GlobalPreferences AppleInterfaceStyle -string "Dark"
+sudo chmod 0644 /Library/Preferences/.GlobalPreferences.plist 2>/dev/null || true
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
     sudo -H -u "$user" defaults write NSGlobalDomain AppleInterfaceStyle -string "Dark"
     sudo killall -u "$user" cfprefsd 2>/dev/null || true
@@ -3953,6 +3936,7 @@ echo "Enabled macOS Dark Mode for all users."
                 else:
                     cmd = """
 sudo defaults delete /Library/Preferences/.GlobalPreferences AppleInterfaceStyle 2>/dev/null || true
+sudo chmod 0644 /Library/Preferences/.GlobalPreferences.plist 2>/dev/null || true
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
     sudo -H -u "$user" defaults delete NSGlobalDomain AppleInterfaceStyle 2>/dev/null || true
     sudo killall -u "$user" cfprefsd 2>/dev/null || true

@@ -151,9 +151,12 @@
             <div class="card-header">
               <div>
                 <h2>Create Standard User Account</h2>
-                <p class="muted" id="createUserHint">Creates a non-admin local account for everyday work and development.</p>
+                <p class="muted" id="createUserHint">Creates the OS account immediately so it appears below. Per-user scripts, wallpaper, Git identity, and tweaks are then applied when you run Step 3.</p>
               </div>
-              <span class="pill pill-accent hidden" id="winDebloatPill">Auto-Debloats Account</span>
+              <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                <span class="pill pill-accent">Runs immediately</span>
+                <span class="pill pill-accent hidden" id="winDebloatPill">Auto-Debloats Account</span>
+              </div>
             </div>
             <form id="createUserForm" class="create-user-form" autocomplete="off">
               <div class="field">
@@ -173,7 +176,7 @@
                 <input type="password" id="newPasswordConfirm" placeholder="Repeat password" required />
               </div>
               <div class="field field-submit">
-                <button type="submit" class="btn btn-primary" id="btnCreateUser">+ Create User</button>
+                <button type="submit" class="btn btn-primary" id="btnCreateUser">+ Create User Now</button>
               </div>
             </form>
             <div class="form-msg hidden" id="createUserMsg"></div>

@@ -4,6 +4,7 @@
 
 # 1. Set system-wide default (applies to newly created users and users without a per-user override)
 sudo defaults write /Library/Preferences/.GlobalPreferences com.apple.swipescrolldirection -bool false
+sudo chmod 0644 /Library/Preferences/.GlobalPreferences.plist 2>/dev/null || true
 
 # 2. Apply to all existing local user accounts (UID >= 500)
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 500 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do

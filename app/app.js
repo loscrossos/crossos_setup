@@ -154,12 +154,15 @@
       appState.snapCleanup.enabled = false;
     }
 
-    // Sync system tweaks preset defaults
+    // Sync system tweaks preset defaults — only auto-enable if at least one recommended tweak is not yet applied
     if (appState.data.os_tweaks) {
-      appState.applySystemTweaks = preset !== "none";
       for (const tw of appState.data.os_tweaks) {
         appState.systemTweaks[tw.id] = Boolean(tw.default_enabled);
       }
+      const hasPendingTweak = appState.data.os_tweaks.some(
+        (tw) => Boolean(tw.default_enabled) && !Boolean(tw.current_state)
+      );
+      appState.applySystemTweaks = preset !== "none" && hasPendingTweak;
     }
 
     renderAll();
@@ -229,11 +232,15 @@
     $("winDebloatPill").classList.toggle("hidden", sys.os !== "windows");
     if (sys.os === "windows") {
       $("createUserHint").textContent =
-        "Creates a standard local Windows account, removes provisioned bloatware system-wide, and configures automatic first-login debloating.";
+        "Creates the local Windows account immediately, removes provisioned bloatware, and configures first-login debloating. Per-user scripts, wallpaper, and tweaks run in Step 3.";
       $("inputTerminalDefaultDir").placeholder = "e.g. C:\\dev (leave blank for Windows default)";
     } else if (sys.os === "macos") {
+      $("createUserHint").textContent =
+        "Creates the macOS account immediately and skips the first-login Setup Assistant. Per-user scripts, wallpaper, and tweaks are applied when you run Step 3.";
       $("inputTerminalDefaultDir").placeholder = "e.g. ~/dev (leave blank for macOS default)";
     } else {
+      $("createUserHint").textContent =
+        "Creates the Linux account immediately so it appears below. Per-user scripts, wallpaper, and tweaks are applied when you run Step 3.";
       $("inputTerminalDefaultDir").placeholder = "e.g. ~/dev or /shared/dev (leave blank for Linux default)";
     }
 
@@ -1919,6 +1926,17 @@
         });
         appState.data.users = res.users;
         syncUserConfigDefaults(res.users, appState.data.user_tasks || []);
+        // Re-check OS tweaks so Step 1 detects the new user needs system-wide tweaks applied in Step 3
+        try {
+          const fresh = await api("/api/state");
+          if (fresh.os_tweaks) {
+            appState.data.os_tweaks = fresh.os_tweaks;
+            if (fresh.os_tweaks.some((tw) => Boolean(tw.default_enabled) && !Boolean(tw.current_state))) {
+              appState.applySystemTweaks = true;
+            }
+          }
+        } catch {}
+        renderSystemTweaks();
         renderUsers();
         updateCounters();
         $("newUsername").value = "";
@@ -1926,7 +1944,7 @@
         $("newPassword").value = "";
         $("newPasswordConfirm").value = "";
         msgEl.className = "form-msg ok";
-        msgEl.textContent = `User "${uname}" created successfully.`;
+        msgEl.textContent = `User "${uname}" created immediately. Configure its tasks/tweaks below, then run Step 3 to apply them.`;
         toast(`Created user "${uname}"`);
       } catch (err) {
         msgEl.className = "form-msg err";
@@ -1934,7 +1952,7 @@
         toast(`Create user failed: ${err.message}`, "err");
       } finally {
         btn.disabled = false;
-        btn.textContent = "+ Create User";
+        btn.textContent = "+ Create User Now";
       }
     });
   };
