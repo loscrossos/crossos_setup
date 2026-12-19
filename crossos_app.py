@@ -30,16 +30,176 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
+import zipfile
+import tarfile
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
 LOG_FILENAME_RE = re.compile(r"^crossos_run_[0-9]{8}_[0-9]{6}(?:_[0-9]+)?\.log$")
 VALID_POWER_ACTIONS = ("none", "standby", "shutdown")
+GITHUB_REPO = "loscrossos/crossos_setup"
+GITHUB_COMMIT_API = f"https://api.github.com/repos/{GITHUB_REPO}/commits/main"
+GITHUB_ZIP_URL = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.zip"
+GITHUB_TAR_URL = f"https://github.com/{GITHUB_REPO}/archive/refs/heads/main.tar.gz"
+
+
+def get_local_commit_sha() -> str:
+    if (REPO_ROOT / ".git").exists() and shutil.which("git"):
+        rc, out, _ = run_quick(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], timeout=5)
+        if rc == 0 and out:
+            return out.strip()
+    marker = REPO_ROOT / ".crossos_commit"
+    if marker.is_file():
+        return marker.read_text(encoding="utf-8", errors="replace").strip()
+    return ""
+
+
+def check_repo_update() -> dict:
+    """Compare local repo HEAD with GitHub main branch (non-blocking, gracefully handles offline)."""
+    local_sha = get_local_commit_sha()
+    result = {
+        "checked": True,
+        "available": False,
+        "local_sha": local_sha[:7] if local_sha else "",
+        "remote_sha": "",
+        "remote_message": "",
+        "error": "",
+    }
+    try:
+        req = urllib.request.Request(
+            GITHUB_COMMIT_API,
+            headers={"User-Agent": f"CrossOS-Setup/{APP_VERSION}", "Accept": "application/vnd.github+json"},
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        remote_sha = (data.get("sha") or "").strip()
+        msg = ((data.get("commit") or {}).get("message") or "").splitlines()[0].strip()
+        result["remote_sha"] = remote_sha[:7]
+        result["remote_message"] = msg
+        if remote_sha and (not local_sha or not remote_sha.startswith(local_sha[:7])):
+            result["available"] = True
+    except Exception as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def apply_repo_update() -> tuple[bool, str]:
+    """Update repository in-place via git pull (or tarball/zip fallback if downloaded without .git)."""
+    if (REPO_ROOT / ".git").exists() and shutil.which("git"):
+        rc, out, err = run_quick(["git", "-C", str(REPO_ROOT), "pull", "--ff-only"], timeout=60)
+        if rc == 0:
+            return True, (out or "Repository updated via git pull.")
+        return False, (err or out or "git pull failed (local uncommitted changes?).")
+
+    # Non-git install fallback: download latest archive and overlay files while preserving logs/
+    try:
+        remote_info = check_repo_update()
+        tmp_dir = Path(tempfile.mkdtemp(prefix="crossos_upd_"))
+        try:
+            if OS_KEY == "windows":
+                arc = tmp_dir / "main.zip"
+                urllib.request.urlretrieve(GITHUB_ZIP_URL, arc)
+                with zipfile.ZipFile(arc, "r") as zf:
+                    zf.extractall(tmp_dir / "ext")
+            else:
+                arc = tmp_dir / "main.tar.gz"
+                urllib.request.urlretrieve(GITHUB_TAR_URL, arc)
+                with tarfile.open(arc, "r:gz") as tf:
+                    tf.extractall(tmp_dir / "ext")
+            inner = next((p for p in (tmp_dir / "ext").iterdir() if p.is_dir()), None)
+            if not inner:
+                return False, "Downloaded archive was empty."
+            for item in inner.iterdir():
+                if item.name in ("logs", ".git"):
+                    continue
+                dst = REPO_ROOT / item.name
+                if item.is_dir():
+                    shutil.copytree(item, dst, dirs_exist_ok=True)
+                else:
+                    shutil.copy2(item, dst)
+            if remote_info.get("remote_sha"):
+                (REPO_ROOT / ".crossos_commit").write_text(remote_info["remote_sha"] + "\n", encoding="utf-8")
+            return True, f"Updated to {remote_info.get('remote_sha') or 'latest main'}."
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+    except Exception as exc:
+        return False, f"Self-update failed: {exc}"
+
+
+def get_admin_desktop_icon_path() -> Path:
+    if OS_KEY == "windows":
+        return Path(os.environ.get("USERPROFILE", "")) / "Desktop" / "CrossOS Setup.lnk"
+    admin_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+    if OS_KEY == "macos":
+        home = Path(f"/Users/{admin_user}") if admin_user and admin_user != "root" else Path.home()
+        return home / "Desktop" / "CrossOS Setup.command"
+    home = Path(f"/home/{admin_user}") if admin_user and admin_user != "root" else Path.home()
+    return home / "Desktop" / "crossos-setup.desktop"
+
+
+def create_admin_desktop_shortcut() -> tuple[bool, str]:
+    """Create a 1-click desktop launcher icon for the admin account to start CrossOS Setup Control Center."""
+    target = get_admin_desktop_icon_path()
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if OS_KEY == "windows":
+            start_ps = str(REPO_ROOT / "start_win.ps1")
+            env = os.environ.copy()
+            env["CROSSOS_LNK"] = str(target)
+            env["CROSSOS_START"] = start_ps
+            env["CROSSOS_DIR"] = str(REPO_ROOT)
+            ps = (
+                "$ws = New-Object -ComObject WScript.Shell; "
+                "$sc = $ws.CreateShortcut($env:CROSSOS_LNK); "
+                "$sc.TargetPath = 'powershell.exe'; "
+                "$sc.Arguments = '-NoProfile -ExecutionPolicy Bypass -File \"' + $env:CROSSOS_START + '\"'; "
+                "$sc.WorkingDirectory = $env:CROSSOS_DIR; "
+                "$sc.Description = 'CrossOS Setup Control Center (Admin)'; "
+                "$sc.IconLocation = 'shell32.dll,21'; "
+                "$sc.Save()"
+            )
+            rc, out, err = run_quick(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], timeout=15, env=env)
+            return rc == 0, (f"Desktop shortcut created at {target}" if rc == 0 else (err or out or "Failed to create shortcut"))
+
+        if OS_KEY == "macos":
+            start_sh = str(REPO_ROOT / "start_mac.sh")
+            content = f"#!/bin/bash\nexec bash \"{start_sh}\"\n"
+            target.write_text(content, encoding="utf-8")
+            os.chmod(target, 0o755)
+            admin_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+            if admin_user and os.geteuid() == 0:
+                run_quick(["chown", f"{admin_user}:staff", str(target)])
+            return True, f"Desktop launcher created at {target}"
+
+        # Linux (.desktop file)
+        start_sh = str(REPO_ROOT / "start_linux.sh")
+        desktop_txt = (
+            "[Desktop Entry]\n"
+            "Version=1.0\n"
+            "Type=Application\n"
+            "Name=CrossOS Setup\n"
+            "Comment=CrossOS Setup Control Center (Admin)\n"
+            f"Exec=bash -c '\"{start_sh}\"; read -p \"Press Enter to close...\"'\n"
+            "Icon=preferences-system\n"
+            "Terminal=true\n"
+            "Categories=System;Settings;\n"
+        )
+        target.write_text(desktop_txt, encoding="utf-8")
+        os.chmod(target, 0o755)
+        admin_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        if admin_user and admin_user != "root":
+            run_quick(["chown", f"{admin_user}:{admin_user}", str(target)])
+            if shutil.which("gio"):
+                run_quick(["sudo", "-H", "-u", admin_user, "gio", "set", str(target), "metadata::trusted", "true"])
+        return True, f"Desktop launcher created at {target}"
+    except Exception as exc:
+        return False, f"Failed to create desktop shortcut: {exc}"
 
 
 class MacSudoManager:
@@ -532,6 +692,8 @@ def get_system_info() -> dict:
         "repo_root": str(REPO_ROOT),
         "app_version": APP_VERSION,
         "macos_sudo_cached": MAC_SUDO.is_cached() if OS_KEY == "macos" else True,
+        "desktop_icon_exists": get_admin_desktop_icon_path().exists(),
+        "desktop_icon_path": str(get_admin_desktop_icon_path()),
         "warnings": warnings,
     }
 
@@ -1445,6 +1607,14 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
             "supports_user_override": True,
         })
         tweaks.append({
+            "id": "lin_filemgr_tree_view",
+            "name": "File Manager Tree View Following Open Folder",
+            "description": "Enables Dolphin's left Folders tree panel + expandable details tree (KDE) and Nautilus expandable tree list view (GNOME), overridable per user.",
+            "default_enabled": True,
+            "current_state": Path("/etc/dconf/db/local.d/01-nautilus-treeview").exists() or Path("/etc/skel/.config/dolphinrc").exists(),
+            "supports_user_override": True,
+        })
+        tweaks.append({
             "id": "pin_terminal_dock",
             "name": "Pin Terminal to Taskbar / Dock",
             "description": "Pins Konsole (KDE) or GNOME Terminal/Console to the panel/dock for all users.",
@@ -1465,6 +1635,7 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
         rc_sc, out_sc, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection"])
         rc_mb, out_mb, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar"])
         rc_dk, out_dk, _ = run_quick(["defaults", "read", "com.apple.dock", "persistent-apps"])
+        rc_fv, out_fv, _ = run_quick(["defaults", "read", "com.apple.finder", "FXPreferredViewStyle"])
         tweaks.extend([
             {
                 "id": "mac_scroll_windows",
@@ -1480,6 +1651,14 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "description": "Automatically hides the top menu bar on desktop & full screen globally, overridable per user.",
                 "default_enabled": True,
                 "current_state": (rc_mb == 0 and out_mb.strip() == "1"),
+                "supports_user_override": True,
+            },
+            {
+                "id": "mac_finder_tree_view",
+                "name": "Finder Tree View (List), Path Bar & File Extensions",
+                "description": "Sets Finder default to expandable List/Tree view (Nlsv), shows Path Bar, Status Bar, Sidebar, and all file extensions (overridable per user).",
+                "default_enabled": True,
+                "current_state": (rc_fv == 0 and out_fv.strip() == "Nlsv"),
                 "supports_user_override": True,
             },
             {
@@ -2626,6 +2805,26 @@ fi
 echo "Applied lin_kde_autohide={mode} for {uname}"
 """
                     rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+                elif tid == "lin_filemgr_tree_view":
+                    bval = "true" if enabled else "false"
+                    vmode = "list-view" if enabled else "icon-view"
+                    cmd = f"""
+KWC=$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)
+if [ -n "$KWC" ]; then
+    sudo -H -u "{uname}" mkdir -p "{home}/.config"
+    sudo -H -u "{uname}" "$KWC" --file "{home}/.config/dolphinrc" --group General --key ShowFoldersPanel --type bool {bval}
+    sudo -H -u "{uname}" "$KWC" --file "{home}/.config/dolphinrc" --group FoldersPanel --key LimitFoldersPanelToHome --type bool false
+    sudo -H -u "{uname}" "$KWC" --file "{home}/.config/dolphinrc" --group DetailsMode --key ExpandableFolders --type bool {bval}
+fi
+if command -v gsettings >/dev/null 2>&1; then
+    sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.nautilus.list-view use-tree-view {bval} 2>/dev/null || true
+    sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.nautilus.preferences default-folder-viewer "'{vmode}'" 2>/dev/null || true
+fi
+echo "Applied lin_filemgr_tree_view={mode} for {uname}"
+"""
+                    rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+                elif tid == "pin_terminal_dock" and enabled:
+                    rc = self._execute_pin_apps_dock({"pinned_ids": [], "include_terminal": True, "users": [{"username": uname, "home": home}]}, sid) or rc
             return rc
 
         if stype == "mac_user_task":
@@ -2671,6 +2870,14 @@ echo "Wallpaper saved and applied for {uname}: $DEST"
                     fs_v = "false" if enabled else "true"
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "_HIHideMenuBar", "-bool", hide_v], sid) or rc
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleMenuBarVisibleInFullscreen", "-bool", fs_v], sid) or rc
+                elif tid == "mac_finder_tree_view":
+                    bval = "true" if enabled else "false"
+                    view = "Nlsv" if enabled else "icnv"
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "FXPreferredViewStyle", "-string", view], sid) or rc
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowPathbar", "-bool", bval], sid) or rc
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowStatusBar", "-bool", bval], sid) or rc
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowSidebar", "-bool", bval], sid) or rc
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleShowAllExtensions", "-bool", bval], sid) or rc
                 elif tid == "pin_terminal_dock" and enabled:
                     rc = self._execute_pin_apps_dock({"pinned_ids": [], "include_terminal": True, "users": [{"username": uname, "home": spec.get("home", "")}]}, sid) or rc
             return rc
@@ -3077,6 +3284,41 @@ command -v dconf >/dev/null 2>&1 && dconf update || true
 echo "Disabled system-wide GNOME Windows-style Alt+Tab override."
 """
                     rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+            if "lin_filemgr_tree_view" in tweaks:
+                enabled = bool(tweaks["lin_filemgr_tree_view"])
+                bval = "true" if enabled else "false"
+                vmode = "list-view" if enabled else "icon-view"
+                cmd = f"""
+# KDE Dolphin: Folders left tree panel (auto-follows active directory) + Expandable Folders
+KWC=$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)
+if [ -n "$KWC" ]; then
+    install -d -m 0755 /etc/skel/.config
+    "$KWC" --file /etc/skel/.config/dolphinrc --group General --key ShowFoldersPanel --type bool {bval}
+    "$KWC" --file /etc/skel/.config/dolphinrc --group FoldersPanel --key LimitFoldersPanelToHome --type bool false
+    "$KWC" --file /etc/skel/.config/dolphinrc --group DetailsMode --key ExpandableFolders --type bool {bval}
+    while IFS=: read -r uname _ uid gid _ hdir _; do
+        if [ "$uid" -ge 1000 ] && [ "$uname" != "nobody" ] && [ -d "$hdir" ]; then
+            install -d -o "$uid" -g "$gid" -m 0755 "$hdir/.config"
+            sudo -H -u "$uname" "$KWC" --file "$hdir/.config/dolphinrc" --group General --key ShowFoldersPanel --type bool {bval}
+            sudo -H -u "$uname" "$KWC" --file "$hdir/.config/dolphinrc" --group FoldersPanel --key LimitFoldersPanelToHome --type bool false
+            sudo -H -u "$uname" "$KWC" --file "$hdir/.config/dolphinrc" --group DetailsMode --key ExpandableFolders --type bool {bval}
+        fi
+    done < /etc/passwd
+fi
+# GNOME Files (Nautilus): expandable list tree view
+if command -v dconf >/dev/null 2>&1 || [ -d /usr/share/gnome-shell ]; then
+    install -d -m 0755 /etc/dconf/profile /etc/dconf/db/local.d
+    [ -f /etc/dconf/profile/user ] || printf "user-db:user\nsystem-db:local\n" > /etc/dconf/profile/user
+    if [ "{'1' if enabled else '0'}" = "1" ]; then
+        printf "[org/gnome/nautilus/list-view]\nuse-tree-view=true\n\n[org/gnome/nautilus/preferences]\ndefault-folder-viewer='list-view'\n" > /etc/dconf/db/local.d/01-nautilus-treeview
+    else
+        rm -f /etc/dconf/db/local.d/01-nautilus-treeview
+    fi
+    command -v dconf >/dev/null 2>&1 && dconf update || true
+fi
+echo "Applied Linux file manager tree view ({bval}) for all users."
+"""
+                rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
             return rc
 
         if OS_KEY == "macos":
@@ -3093,6 +3335,23 @@ echo "Disabled system-wide GNOME Windows-style Alt+Tab override."
                     rc = self._run_subprocess(["bash", script], sid) or rc
                 else:
                     rc = self._run_subprocess(["sudo", "defaults", "write", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar", "-bool", "false"], sid) or rc
+            if "mac_finder_tree_view" in tweaks:
+                enabled = bool(tweaks["mac_finder_tree_view"])
+                bval = "true" if enabled else "false"
+                view = "Nlsv" if enabled else "icnv"
+                cmd = f"""
+sudo defaults write /Library/Preferences/.GlobalPreferences AppleShowAllExtensions -bool {bval}
+for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {{print $1}}'); do
+    sudo -H -u "$user" defaults write com.apple.finder FXPreferredViewStyle -string "{view}"
+    sudo -H -u "$user" defaults write com.apple.finder ShowPathbar -bool {bval}
+    sudo -H -u "$user" defaults write com.apple.finder ShowStatusBar -bool {bval}
+    sudo -H -u "$user" defaults write com.apple.finder ShowSidebar -bool {bval}
+    sudo -H -u "$user" defaults write NSGlobalDomain AppleShowAllExtensions -bool {bval}
+done
+killall Finder 2>/dev/null || true
+echo "Applied macOS Finder tree/list view, Path Bar, Status Bar & file extensions ({bval}) for all users."
+"""
+                rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
             return rc
         return 0
 
@@ -3333,8 +3592,10 @@ if ($sid -and (Test-Path ("Registry::HKEY_USERS\\" + $sid))) {{
 # ---------------------------------------------------------------------------
 
 class CrossOSState:
-    def __init__(self, token: str) -> None:
+    def __init__(self, token: str, port: int = 0) -> None:
         self.token = token
+        self.port = port
+        self.server = None
         self.runner = JobRunner()
         self.sys_info: dict = {}
         self.catalog: list[dict] = []
@@ -3342,8 +3603,17 @@ class CrossOSState:
         self.users: list[dict] = []
         self.user_tasks: list[dict] = []
         self.os_tweaks: list[dict] = []
+        self.update_info: dict = {"checked": False, "available": False, "local_sha": get_local_commit_sha()[:7], "remote_sha": "", "remote_message": "", "error": ""}
         self._scan_lock = threading.Lock()
         self.rescan()
+        # Non-blocking background check for repo updates on GitHub
+        threading.Thread(target=self.refresh_update_status, daemon=True).start()
+
+    def refresh_update_status(self) -> dict:
+        info = check_repo_update()
+        self.update_info = info
+        self.runner.emit("update_status", info)
+        return info
 
     def rescan(self) -> dict:
         with self._scan_lock:
@@ -3367,6 +3637,7 @@ class CrossOSState:
             "job": self.runner.get_state(),
             "saved_logs": list_saved_logs(),
             "logs_dir": str(LOGS_DIR),
+            "update": self.update_info,
         }
 
 
@@ -3445,6 +3716,10 @@ def make_handler(state: CrossOSState):
 
                 if route == "/api/state":
                     self._send_json(state.public_snapshot())
+                    return
+
+                if route == "/api/update/status":
+                    self._send_json(state.update_info)
                     return
 
                 if route == "/api/log":
@@ -3591,6 +3866,45 @@ def make_handler(state: CrossOSState):
                 self._send_json({"ok": ok, "message": msg, "macos_sudo_cached": MAC_SUDO.is_cached()}, status=200 if ok else 400)
                 return
 
+            if route == "/api/app/create-desktop-icon":
+                ok, msg = create_admin_desktop_shortcut()
+                state.sys_info["desktop_icon_exists"] = get_admin_desktop_icon_path().exists()
+                self._send_json({"ok": ok, "message": msg, "desktop_icon_exists": state.sys_info["desktop_icon_exists"]}, status=200 if ok else 400)
+                return
+
+            if route == "/api/update/check":
+                info = state.refresh_update_status()
+                self._send_json(info)
+                return
+
+            if route == "/api/update/apply":
+                if state.runner.running:
+                    self._send_json({"ok": False, "message": "Cannot self-update while a setup job is running."}, status=409)
+                    return
+                ok, msg = apply_repo_update()
+                if not ok:
+                    self._send_json({"ok": False, "message": msg}, status=400)
+                    return
+                self._send_json({"ok": True, "message": msg, "restarting": True})
+
+                def _restart_later():
+                    time.sleep(0.7)
+                    cmd = [sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(state.port), "--token", state.token]
+                    try:
+                        if state.server is not None:
+                            state.server.shutdown()
+                            state.server.server_close()
+                    except Exception:
+                        pass
+                    if OS_KEY == "windows":
+                        subprocess.Popen(cmd, cwd=str(REPO_ROOT))
+                        os._exit(0)
+                    else:
+                        os.execv(sys.executable, cmd)
+
+                threading.Thread(target=_restart_later, daemon=True).start()
+                return
+
             if route == "/api/users/create":
                 ok, msg = create_user_now(
                     body.get("username", ""),
@@ -3662,6 +3976,7 @@ def pick_free_port(preferred: int) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="CrossOS Setup Central Web App")
     parser.add_argument("--port", type=int, default=0, help="Port to bind on 127.0.0.1 (0 = auto)")
+    parser.add_argument("--token", type=str, default="", help="Optional session token (used during self-update restart)")
     parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser")
     parser.add_argument("--mac-askpass-file", type=str, default="", help="Internal one-time 0600 file for macOS SUDO_ASKPASS")
     args = parser.parse_args()
@@ -3674,11 +3989,12 @@ def main() -> int:
         return 1
 
     print("CrossOS Setup: Scanning system, installed apps, and users...", flush=True)
-    token = secrets.token_urlsafe(24)
-    state = CrossOSState(token)
-
+    token = args.token or secrets.token_urlsafe(24)
     port = pick_free_port(args.port)
+    state = CrossOSState(token, port=port)
+
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
+    state.server = server
     url = f"http://127.0.0.1:{port}/?token={token}"
 
     print("", flush=True)

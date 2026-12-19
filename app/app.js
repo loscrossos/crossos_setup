@@ -37,6 +37,7 @@
     logs: [],
     savedLogs: [],
     logsDir: "",
+    updateInfo: { checked: false, available: false },
     viewingSavedLog: null, // { filename, lines }
     postAction: "none",
     powerOnlyOnSuccess: false,
@@ -236,6 +237,38 @@
       macAuth.classList.remove("hidden");
     } else {
       macAuth.classList.add("hidden");
+    }
+
+    // Admin Desktop shortcut button
+    const deskBtn = $("btnDesktopIcon");
+    if (sys.is_admin) {
+      deskBtn.classList.remove("hidden");
+      deskBtn.textContent = sys.desktop_icon_exists ? "✓ Desktop Icon" : "🖥 Desktop Icon";
+      deskBtn.title = sys.desktop_icon_exists
+        ? `Desktop launcher present at ${sys.desktop_icon_path} (click to recreate)`
+        : `Add CrossOS Setup launcher to ${sys.desktop_icon_path}`;
+    } else {
+      deskBtn.classList.add("hidden");
+    }
+
+    renderUpdateButton();
+  };
+
+  const renderUpdateButton = () => {
+    const btn = $("btnSelfUpdate");
+    const u = appState.updateInfo || {};
+    if (u.available) {
+      btn.classList.remove("btn-ghost");
+      btn.classList.add("btn-update-lit");
+      btn.textContent = `⬆ Update (${u.remote_sha || "new"})`;
+      btn.title = `Update available: ${u.local_sha || "local"} → ${u.remote_sha}${u.remote_message ? ` — ${u.remote_message}` : ""}. Click to self-update & restart.`;
+    } else {
+      btn.classList.remove("btn-update-lit");
+      btn.classList.add("btn-ghost");
+      btn.textContent = u.checked && !u.error ? "✓ Up to date" : "⬆ Check Update";
+      btn.title = u.error
+        ? `Could not check GitHub (${u.error}). Click to retry.`
+        : `Local commit: ${u.local_sha || "unknown"}. Click to check GitHub for updates.`;
     }
   };
 
@@ -1281,6 +1314,11 @@
       toast(data.message || "Power action cancelled");
     });
 
+    es.addEventListener("update_status", (e) => {
+      appState.updateInfo = JSON.parse(e.data);
+      renderUpdateButton();
+    });
+
     es.addEventListener("run_finished", async (e) => {
       appState.job = JSON.parse(e.data);
       appState.completionDismissed = false;
@@ -1325,6 +1363,60 @@
     $("btnTheme").addEventListener("click", toggleTheme);
     $("btnRescan").addEventListener("click", () => doRescan(true));
     $("btnPostRescan").addEventListener("click", () => doRescan(true));
+
+    $("btnDesktopIcon").addEventListener("click", async () => {
+      const btn = $("btnDesktopIcon");
+      btn.disabled = true;
+      try {
+        const res = await api("/api/app/create-desktop-icon", "POST", {});
+        if (appState.data?.system) appState.data.system.desktop_icon_exists = Boolean(res.desktop_icon_exists);
+        renderSystemHeader();
+        toast(res.message || "Desktop icon created");
+      } catch (err) {
+        toast(`Desktop icon failed: ${err.message}`, "err");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btnSelfUpdate").addEventListener("click", async () => {
+      const btn = $("btnSelfUpdate");
+      const u = appState.updateInfo || {};
+      if (!u.available) {
+        btn.disabled = true;
+        btn.textContent = "Checking…";
+        try {
+          appState.updateInfo = await api("/api/update/check", "POST", {});
+          renderUpdateButton();
+          toast(
+            appState.updateInfo.available
+              ? `Update available (${appState.updateInfo.remote_sha}): click again to install!`
+              : "CrossOS Setup is already up to date"
+          );
+        } catch (err) {
+          toast(`Update check failed: ${err.message}`, "err");
+          renderUpdateButton();
+        } finally {
+          btn.disabled = false;
+        }
+        return;
+      }
+
+      if (!confirm(`Update CrossOS Setup to ${u.remote_sha}${u.remote_message ? ` ("${u.remote_message}")` : ""} and restart the web app?`)) {
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Updating…";
+      try {
+        const res = await api("/api/update/apply", "POST", {});
+        toast(res.message || "Updated! Restarting Control Center…");
+        setTimeout(() => window.location.reload(), 2400);
+      } catch (err) {
+        toast(`Self-update failed: ${err.message}`, "err");
+        btn.disabled = false;
+        renderUpdateButton();
+      }
+    });
 
     document.querySelectorAll(".step-tab").forEach((tab) => {
       tab.addEventListener("click", () => setStep(Number(tab.dataset.step)));
@@ -1620,6 +1712,7 @@
       appState.job = snap.job || { running: false, steps: [] };
       appState.savedLogs = snap.saved_logs || [];
       appState.logsDir = snap.logs_dir || "";
+      appState.updateInfo = snap.update || { checked: false, available: false };
       if (appState.job.post_action) appState.postAction = appState.job.post_action;
       if (appState.job.power_only_on_success != null) appState.powerOnlyOnSuccess = Boolean(appState.job.power_only_on_success);
       appState.powerCountdown = appState.job.power_countdown || null;
