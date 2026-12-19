@@ -37,7 +37,7 @@ import tarfile
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.6.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
@@ -1864,6 +1864,7 @@ $result | ConvertTo-Json -Compress
                 for u in parsed:
                     uname = u.get("username", "")
                     is_curr = uname.lower() == current
+                    av_cand = Path(r"C:\ProgramData\crossos_setup\avatars") / uname / "avatar_192.jpg"
                     users.append({
                         "username": uname,
                         "display_name": (u.get("display_name") or uname).strip(),
@@ -1872,6 +1873,7 @@ $result | ConvertTo-Json -Compress
                         "profile_exists": bool(u.get("profile_exists")),
                         "home": u.get("home") or "",
                         "sid": u.get("sid") or "",
+                        "avatar_path": str(av_cand) if av_cand.is_file() else "",
                         "execution_mode": "Immediate" if is_curr else "First Login",
                         "protected": is_curr or uname.lower() in ("administrator", "guest", "defaultaccount", "wdagutilityaccount"),
                     })
@@ -1896,6 +1898,11 @@ $result | ConvertTo-Json -Compress
                 if uid >= 1000 and uname != "nobody" and not shell.endswith("nologin") and not shell.endswith("false"):
                     is_curr = uname.lower() == current
                     shown = gecos.split(",")[0].strip() if gecos else ""
+                    av_path = ""
+                    for cand in (Path(f"/var/lib/AccountsService/icons/{uname}"), Path(home) / ".face"):
+                        if cand.is_file():
+                            av_path = str(cand)
+                            break
                     users.append({
                         "username": uname,
                         "display_name": shown or uname,
@@ -1903,6 +1910,7 @@ $result | ConvertTo-Json -Compress
                         "is_current": is_curr,
                         "profile_exists": Path(home).is_dir(),
                         "home": home,
+                        "avatar_path": av_path,
                         "execution_mode": "Immediate",
                         "protected": is_curr or uid < 1000,
                     })
@@ -1937,6 +1945,18 @@ $result | ConvertTo-Json -Compress
                             if cand:
                                 shown = cand
                     is_curr = uname.lower() == current
+                    av_path = ""
+                    shared_av = Path(f"/Users/Shared/crossos_avatars/{uname}.jpg")
+                    if shared_av.is_file():
+                        av_path = str(shared_av)
+                    else:
+                        rc_pic, out_pic, _ = run_quick(["dscl", ".", "-read", f"/Users/{uname}", "Picture"], timeout=3)
+                        if rc_pic == 0 and out_pic:
+                            for pl in out_pic.splitlines():
+                                p_cand = pl.split(":", 1)[-1].strip() if ":" in pl else pl.strip()
+                                if p_cand.startswith("/") and os.path.isfile(p_cand) and Path(p_cand).suffix.lower() in IMAGE_EXTS:
+                                    av_path = p_cand
+                                    break
                     users.append({
                         "username": uname,
                         "display_name": shown or uname,
@@ -1944,6 +1964,7 @@ $result | ConvertTo-Json -Compress
                         "is_current": is_curr,
                         "profile_exists": Path(home).is_dir(),
                         "home": home,
+                        "avatar_path": av_path,
                         "execution_mode": "Immediate",
                         "protected": is_curr or uid < 501,
                     })
@@ -2095,6 +2116,31 @@ def apply_wallpaper_immediately(username: str, wallpaper_path: str, users: list[
     return rc == 0, ("Wallpaper applied." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper."))
 
 
+def apply_avatar_immediately(username: str, avatar_path: str, users: list[dict]) -> tuple[bool, str]:
+    """Apply a user account picture (avatar) immediately on Windows, Linux, or macOS."""
+    avatar_path = avatar_path.strip()
+    if not avatar_path or not os.path.isfile(avatar_path):
+        return False, f"Picture file not found: {avatar_path}"
+    uinfo = next((u for u in users if u["username"] == username), None)
+    if not uinfo:
+        return False, f"User '{username}' not found."
+    temp_runner = JobRunner()
+    if OS_KEY == "windows":
+        rc = temp_runner._execute_win_user_avatar(username, uinfo.get("sid") or "", avatar_path, "instant_av")
+        return rc == 0, ("User picture updated." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set user picture."))
+    if OS_KEY == "linux":
+        rc = temp_runner._execute_step({
+            "id": "instant_av",
+            "_exec": {"type": "lin_user_avatar", "username": username, "home": uinfo.get("home") or f"/home/{username}", "avatar_path": avatar_path},
+        })
+        return rc == 0, ("User picture updated." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set user picture."))
+    rc = temp_runner._execute_step({
+        "id": "instant_av",
+        "_exec": {"type": "mac_user_avatar", "username": username, "home": uinfo.get("home") or f"/Users/{username}", "avatar_path": avatar_path},
+    })
+    return rc == 0, ("User picture updated." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set user picture."))
+
+
 def set_user_role(username: str, make_admin: bool, users: list[dict]) -> tuple[bool, str]:
     """Promote or demote a local user between Admin and Standard User (protects current admin & system accounts)."""
     username = username.strip()
@@ -2206,12 +2252,14 @@ def get_wallpaper_quick_roots() -> list[dict]:
         roots.append(("C:\\shared", Path(r"C:\shared")))
         roots.append(("Pictures", Path(os.environ.get("USERPROFILE", "")) / "Pictures"))
         roots.append(("Windows Wallpapers", Path(r"C:\Windows\Web\Wallpaper")))
+        roots.append(("Account Pictures", Path(r"C:\ProgramData\Microsoft\User Account Pictures")))
         roots.append(("Repo", REPO_ROOT))
     elif OS_KEY == "macos":
         roots.append(("Shared", Path("/Users/Shared")))
         admin_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
         if admin_u and admin_u != "root":
             roots.append(("Pictures", Path(f"/Users/{admin_u}/Pictures")))
+        roots.append(("User Pictures", Path("/Library/User Pictures")))
         roots.append(("macOS Wallpapers", Path("/System/Library/Desktop Pictures")))
         roots.append(("Repo", REPO_ROOT))
     else:
@@ -2220,6 +2268,7 @@ def get_wallpaper_quick_roots() -> list[dict]:
         if admin_u and admin_u != "root":
             roots.append(("Pictures", Path(f"/home/{admin_u}/Pictures")))
         roots.append(("System Wallpapers", Path("/usr/share/backgrounds")))
+        roots.append(("Icons / Pixmaps", Path("/usr/share/pixmaps")))
         roots.append(("Repo", REPO_ROOT))
     return [{"label": lbl, "path": str(p)} for lbl, p in roots if p.exists() and p.is_dir()]
 
@@ -2483,13 +2532,14 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             continue
         uinfo = user_map[uname]
         tasks = list(cfg.get("tasks") or [])
+        avatar_path = (cfg.get("avatar_path") or "").strip()
         wallpaper_path = (cfg.get("wallpaper_path") or "").strip()
         git_name = (cfg.get("git_name") or "").strip()
         git_email = (cfg.get("git_email") or "").strip()
         raw_overrides = cfg.get("tweak_overrides") or {}
         active_overrides = {k: v for k, v in raw_overrides.items() if v in ("enable", "disable")}
 
-        if not tasks and not wallpaper_path and not active_overrides and not git_name and not git_email:
+        if not tasks and not avatar_path and not wallpaper_path and not active_overrides and not git_name and not git_email:
             continue
 
         if OS_KEY == "windows":
@@ -2497,6 +2547,8 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             parts = list(tasks)
             if git_name or git_email:
                 parts.append("git identity")
+            if avatar_path:
+                parts.append("user picture")
             if wallpaper_path:
                 parts.append("wallpaper")
             if active_overrides:
@@ -2508,7 +2560,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                 "target": f"User: {uname}",
                 "mode": mode,
                 "command_preview": (
-                    f"Run tasks/git/overrides/wallpaper now for active user '{uname}'"
+                    f"Run tasks/git/overrides/avatar/wallpaper now for active user '{uname}'"
                     if mode == "Immediate"
                     else f"Stage C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}.bat + RunOnce hook for '{uname}'"
                 ),
@@ -2517,6 +2569,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "username": uname,
                     "tasks": tasks,
                     "tweak_overrides": active_overrides,
+                    "avatar_path": avatar_path,
                     "wallpaper_path": wallpaper_path,
                     "git_name": git_name,
                     "git_email": git_email,
@@ -2547,6 +2600,16 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} git config --global user.name / user.email",
                     "_exec": {"type": "unix_user_git_identity", "username": uname, "git_name": git_name, "git_email": git_email},
+                })
+            if avatar_path:
+                steps.append({
+                    "id": f"user_lin_{uname}_avatar",
+                    "title": f"User '{uname}': Set User Picture ({Path(avatar_path).name})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Set AccountsService icon & ~/.face for {uname} -> {avatar_path}",
+                    "_exec": {"type": "lin_user_avatar", "username": uname, "home": home, "avatar_path": avatar_path},
                 })
             if wallpaper_path:
                 steps.append({
@@ -2590,6 +2653,16 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} git config --global user.name / user.email",
                     "_exec": {"type": "unix_user_git_identity", "username": uname, "git_name": git_name, "git_email": git_email},
+                })
+            if avatar_path:
+                steps.append({
+                    "id": f"user_mac_{uname}_avatar",
+                    "title": f"User '{uname}': Set User Picture ({Path(avatar_path).name})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Import JPEGPhoto + Picture into macOS Open Directory for {uname}",
+                    "_exec": {"type": "mac_user_avatar", "username": uname, "home": home, "avatar_path": avatar_path},
                 })
             if wallpaper_path:
                 steps.append({
@@ -3117,6 +3190,38 @@ echo "Snap completely removed and blocked."
                 return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
             return 0
 
+        if stype == "lin_user_avatar":
+            uname = spec["username"]
+            home = spec["home"]
+            apath = spec["avatar_path"]
+            if not os.path.isfile(apath):
+                self.log(f"Error: User picture file not found: {apath}", sid)
+                return 1
+            cmd = f"""
+set -e
+mkdir -p /var/lib/AccountsService/icons /var/lib/AccountsService/users
+cp -f "$CROSSOS_AV" "/var/lib/AccountsService/icons/{uname}"
+chmod 0644 "/var/lib/AccountsService/icons/{uname}"
+if [ -d "{home}" ]; then
+    cp -f "$CROSSOS_AV" "{home}/.face"
+    chown "{uname}:{uname}" "{home}/.face" 2>/dev/null || chown "{uname}" "{home}/.face"
+    chmod 0644 "{home}/.face"
+fi
+UF="/var/lib/AccountsService/users/{uname}"
+if [ -f "$UF" ]; then
+    if grep -q '^Icon=' "$UF"; then
+        sed -i "s|^Icon=.*|Icon=/var/lib/AccountsService/icons/{uname}|" "$UF"
+    else
+        printf "\\nIcon=/var/lib/AccountsService/icons/{uname}\\n" >> "$UF"
+    fi
+else
+    printf "[User]\\nIcon=/var/lib/AccountsService/icons/{uname}\\nSystemAccount=false\\n" > "$UF"
+fi
+chmod 0644 "$UF"
+echo "User picture set for {uname}: /var/lib/AccountsService/icons/{uname}"
+"""
+            return self._run_subprocess(["bash", "-c", cmd], sid, env={"CROSSOS_AV": apath})
+
         if stype == "lin_user_wallpaper":
             uname = spec["username"]
             home = spec["home"]
@@ -3234,6 +3339,35 @@ echo "Applied os_dark_mode=disable for {uname}"
                 script = str(REPO_ROOT / "mac" / "user_dev_install.sh")
                 return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
             return 0
+
+        if stype == "mac_user_avatar":
+            uname = spec["username"]
+            apath = spec["avatar_path"]
+            if not os.path.isfile(apath):
+                self.log(f"Error: User picture file not found: {apath}", sid)
+                return 1
+            cmd = f"""
+set -e
+AVDIR="/Users/Shared/crossos_avatars"
+sudo mkdir -p "$AVDIR"
+sudo chmod 0755 "$AVDIR"
+DEST="$AVDIR/{uname}.jpg"
+if command -v sips >/dev/null 2>&1; then
+    sudo sips -s format jpeg -Z 512 "$CROSSOS_AV" --out "$DEST" >/dev/null 2>&1 || sudo cp -f "$CROSSOS_AV" "$DEST"
+else
+    sudo cp -f "$CROSSOS_AV" "$DEST"
+fi
+sudo chmod 0644 "$DEST"
+sudo dscl . -delete "/Users/{uname}" JPEGPhoto >/dev/null 2>&1 || true
+sudo dscl . -delete "/Users/{uname}" Picture >/dev/null 2>&1 || true
+sudo dscl . -create "/Users/{uname}" Picture "$DEST"
+TMPIMP="$(mktemp /tmp/crossos_dsimport_XXXXXX)"
+trap 'rm -f "$TMPIMP"' EXIT
+printf '0x0A 0x5C 0x3A 0x2C dsRecTypeStandard:Users 2 dsAttrTypeStandard:RecordName externalbinary:dsAttrTypeStandard:JPEGPhoto\\n%s:%s\\n' "{uname}" "$DEST" > "$TMPIMP"
+sudo /usr/bin/dsimport "$TMPIMP" /Local/Default M
+echo "User picture set for {uname} (Picture + JPEGPhoto): $DEST"
+"""
+            return self._run_subprocess(["bash", "-c", cmd], sid, env={"CROSSOS_AV": apath})
 
         if stype == "mac_user_wallpaper":
             uname = spec["username"]
@@ -3965,12 +4099,63 @@ echo "Applied macOS keyboard repeat & smart quotes/dashes tweak (enabled={enable
             return rc
         return 0
 
+    def _execute_win_user_avatar(self, uname: str, sid_str: str, avatar_path: str, sid: str) -> int:
+        if not avatar_path or not os.path.isfile(avatar_path):
+            self.log(f"Error: User picture file not found: {avatar_path}", sid)
+            return 1
+        ps = r"""
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Drawing
+$uname = $env:CROSSOS_AV_USER
+$sid = $env:CROSSOS_AV_SID
+$src = $env:CROSSOS_AV_SRC
+if (-not $sid) {
+    $sid = (Get-LocalUser -Name $uname).SID.Value
+}
+$dir = Join-Path "C:\ProgramData\crossos_setup\avatars" $uname
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$img = [System.Drawing.Image]::FromFile($src)
+try {
+    $side = [Math]::Min($img.Width, $img.Height)
+    $cx = [int](($img.Width - $side) / 2)
+    $cy = [int](($img.Height - $side) / 2)
+    $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AccountPicture\Users\$sid"
+    New-Item -Path $regPath -Force | Out-Null
+    foreach ($sz in @(32, 40, 48, 64, 96, 192, 208, 240, 424, 448, 1080)) {
+        $bmp = New-Object System.Drawing.Bitmap($sz, $sz)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.DrawImage($img, (New-Object System.Drawing.Rectangle(0, 0, $sz, $sz)), (New-Object System.Drawing.Rectangle($cx, $cy, $side, $side)), [System.Drawing.GraphicsUnit]::Pixel)
+        $g.Dispose()
+        $outFile = Join-Path $dir ("avatar_{0}.jpg" -f $sz)
+        $bmp.Save($outFile, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+        $bmp.Dispose()
+        Set-ItemProperty -Path $regPath -Name ("Image{0}" -f $sz) -Value $outFile -Type String
+    }
+} finally {
+    $img.Dispose()
+}
+icacls "C:\ProgramData\crossos_setup\avatars" /grant "*S-1-5-32-545:(OI)(CI)(RX)" | Out-Null
+Write-Host "User picture registered for $uname ($sid) in $dir"
+"""
+        return self._run_subprocess(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+            sid,
+            env={"CROSSOS_AV_USER": uname, "CROSSOS_AV_SID": sid_str, "CROSSOS_AV_SRC": avatar_path},
+        )
+
     def _execute_win_user_tasks(self, spec: dict, sid: str) -> int:
         uname = spec["username"]
         tasks = spec.get("tasks") or []
         tweak_overrides = spec.get("tweak_overrides") or {}
+        avatar_path = (spec.get("avatar_path") or "").strip()
         wallpaper_path = (spec.get("wallpaper_path") or "").strip()
         is_current = spec["is_current"]
+
+        if avatar_path and os.path.isfile(avatar_path):
+            self._execute_win_user_avatar(uname, spec.get("sid") or "", avatar_path, sid)
+        elif avatar_path:
+            self.log(f"Warning: User picture file not found: {avatar_path}", sid)
 
         # Stage reusable scripts & wallpapers in C:\ProgramData\crossos_setup so standard users can read/execute them
         stage_dir = Path(r"C:\ProgramData\crossos_setup")
@@ -4580,6 +4765,17 @@ def make_handler(state: CrossOSState):
                     state.users,
                 )
                 self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+                return
+
+            if route == "/api/users/set-avatar":
+                ok, msg = apply_avatar_immediately(
+                    body.get("username", ""),
+                    body.get("avatar_path", ""),
+                    state.users,
+                )
+                if ok:
+                    state.users = list_local_users()
+                self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
                 return
 
             if route == "/api/upgrade-all":

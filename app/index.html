@@ -188,8 +188,9 @@
           <div class="section-header-row">
             <div>
               <h2>Local Users, Accounts &amp; Per-User Overrides</h2>
-              <p class="muted">Manage existing and new users (shown name, password, wallpaper, deletion), choose per-user scripts, and override any system-wide OS tweak for individual accounts.</p>
+              <p class="muted">Click any user card to expand and edit its picture, wallpaper, password, scripts, Git/SSH, or OS tweak overrides.</p>
             </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnToggleAllUsers">Expand All</button>
           </div>
 
           <div class="users-grid" id="usersContainer"></div>
@@ -312,7 +313,7 @@
     <div class="modal-dialog card">
       <div class="modal-header">
         <div>
-          <h2 style="margin:0;">Select Wallpaper Image</h2>
+          <h2 id="wpModalTitle" style="margin:0;">Select Wallpaper Image</h2>
           <div class="muted" id="wpModalPath" style="font-family:var(--mono); font-size:12px;"></div>
         </div>
         <button type="button" class="btn btn-ghost btn-sm" id="btnWpModalClose">✕</button>

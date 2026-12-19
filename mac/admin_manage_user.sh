@@ -74,43 +74,123 @@ if [ "$ACTION" = "create" ]; then
     sudo createhomedir -c -u "$USERNAME" >/dev/null 2>&1 || true
     sudo mkdir -p "/Users/$USERNAME/Library/Preferences"
 
-    # Pre-mark macOS Setup Assistant (Dark Mode, Touch ID, Siri, Apple ID, Privacy, Screen Time, Apple Intelligence)
-    # as completed so the user lands directly on the Desktop without overwriting CrossOS preferences
-    OS_VER="$(sw_vers -productVersion 2>/dev/null || echo "15.0")"
-    OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "24A000")"
-    SA_PLIST="/Users/$USERNAME/Library/Preferences/com.apple.SetupAssistant.plist"
-    for KEY in \
-        DidSeeCloudSetup \
-        DidSeeSiriSetup \
-        DidSeePrivacy \
-        DidSeeAppearanceSetup \
-        DidSeeTouchIDSetup \
-        DidSeeScreenTime \
-        DidSeeApplePaySetup \
-        DidSeeActivationLock \
-        DidSeeTrueTonePrivacy \
-        DidSeeiCloudLoginForStorageServices \
-        DidSeeSyncSetup \
-        DidSeeSyncSetup2 \
-        DidSeeAvatarSetup \
-        DidSeeAccessibility \
-        DidSeeIntelligence \
-        DidSeeUnlockWithWatch \
-        DidSeeTermsOfAddress \
-        DidSeeSetupComplete \
-        SkipFirstLoginOptimization \
-        RunNonInteractive; do
-        sudo defaults write "$SA_PLIST" "$KEY" -bool true
-    done
-    sudo defaults write "$SA_PLIST" GestureMovieSeen -string "none"
-    sudo defaults write "$SA_PLIST" LastSeenCloudProductVersion -string "$OS_VER"
-    sudo defaults write "$SA_PLIST" LastSeenBuddyBuildVersion -string "$OS_BUILD"
-    sudo defaults write "$SA_PLIST" LastPreloginTasksPerformedVersion -string "$OS_VER"
-    sudo defaults write "$SA_PLIST" LastPreloginTasksPerformedBuild -string "$OS_BUILD"
+    # Pre-mark macOS Setup Assistant (including macOS Tahoe Apple Account, Age Group, Liquid Glass,
+    # Dark Mode, Touch ID, Siri, Privacy, Screen Time, Apple Intelligence) as completed so the user
+    # lands directly on the Desktop without overwriting CrossOS preferences.
+    OS_VER="$(sw_vers -productVersion 2>/dev/null || echo "26.0")"
+    OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "25A000")"
+    ADMIN_SA_PLIST="/Users/$CURRENT_ADMIN/Library/Preferences/com.apple.SetupAssistant.plist"
+    USER_SA_PLIST="/Users/$USERNAME/Library/Preferences/com.apple.SetupAssistant.plist"
+    USER_SA_MANAGED="/Users/$USERNAME/Library/Preferences/com.apple.SetupAssistant.managed.plist"
+
+    sudo python3 - "$ADMIN_SA_PLIST" "$USER_SA_PLIST" "$USER_SA_MANAGED" "$OS_VER" "$OS_BUILD" << 'PYEOF'
+import os, plistlib, re, sys
+
+admin_plist, user_plist, user_managed, os_ver, os_build = sys.argv[1:6]
+data = {}
+
+# 1. Copy only non-PII completion/version keys from the already-configured admin account
+#    (future-proof: captures macOS Tahoe / future release keys like Age Group & Liquid Glass automatically)
+SAFE_KEY_RE = re.compile(r"^(DidSee|LastSeen|LastPrelogin|Skip|MiniBuddy|GestureMovieSeen|RunNonInteractive|PreviousSystem|PreviousBuild)")
+if os.path.isfile(admin_plist):
+    try:
+        with open(admin_plist, "rb") as f:
+            src = plistlib.load(f)
+        for k, v in src.items():
+            if SAFE_KEY_RE.match(k) and isinstance(v, (bool, int, str)):
+                data[k] = v
+    except Exception:
+        pass
+
+# 2. Explicitly enforce all known Setup Assistant & MiniBuddy skip flags (macOS 13 through 26 Tahoe)
+bool_true_keys = [
+    "DidSeeCloudSetup",
+    "DidSeeAppleAccountSetup",
+    "DidSeeAppleIDSetup",
+    "DidSeeSiriSetup",
+    "DidSeePrivacy",
+    "DidSeeAppearanceSetup",
+    "DidSeeLiquidGlassSetup",
+    "DidSeeStyleSetup",
+    "DidSeeAgeGroupSetup",
+    "DidSeeAgeAssuranceSetup",
+    "DidSeeTouchIDSetup",
+    "DidSeeScreenTime",
+    "DidSeeApplePaySetup",
+    "DidSeeActivationLock",
+    "DidSeeTrueTonePrivacy",
+    "DidSeeiCloudLoginForStorageServices",
+    "DidSeeSyncSetup",
+    "DidSeeSyncSetup2",
+    "DidSeeAvatarSetup",
+    "DidSeeAccessibility",
+    "DidSeeIntelligence",
+    "DidSeeUnlockWithWatch",
+    "DidSeeTermsOfAddress",
+    "DidSeeSetupComplete",
+    "DidSeeWallpaperSetup",
+    "SkipCloudSetup",
+    "SkipFirstLoginOptimization",
+    "RunNonInteractive",
+    "MiniBuddyLaunchedPostMigration",
+]
+for k in bool_true_keys:
+    data[k] = True
+
+data["MiniBuddyShouldLaunchToResumeSetup"] = False
+data["GestureMovieSeen"] = "none"
+data["LastSeenCloudProductVersion"] = os_ver
+data["LastSeenSiriProductVersion"] = os_ver
+data["LastSeenIntelligenceProductVersion"] = os_ver
+data["LastSeenBuddyBuildVersion"] = os_build
+data["LastPreloginTasksPerformedVersion"] = os_ver
+data["LastPreloginTasksPerformedBuild"] = os_build
+data["PreviousSystemVersion"] = os_ver
+data["PreviousBuildVersion"] = os_build
+
+os.makedirs(os.path.dirname(user_plist), exist_ok=True)
+with open(user_plist, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+
+# 3. Also write managed SkipSetupItems list (covers macOS Tahoe AppleID, LiquidGlass, AgeAssurance, etc.)
+managed = {
+    "SkipCloudSetup": True,
+    "SkipSiriSetup": True,
+    "SkipPrivacySetup": True,
+    "SkipAppearance": True,
+    "SkipTouchIDSetup": True,
+    "SkipScreenTime": True,
+    "SkipiCloudStorageSetup": True,
+    "SkipSetupItems": [
+        "Welcome",
+        "AppleID",
+        "AppleAccount",
+        "AgeAssurance",
+        "AgeGroup",
+        "LiquidGlass",
+        "Appearance",
+        "Analytics",
+        "Privacy",
+        "ScreenTime",
+        "Siri",
+        "Intelligence",
+        "TouchID",
+        "FileVault",
+        "TermsOfAddress",
+        "Accessibility",
+        "Wallpaper",
+        "UpdateCompleted",
+    ],
+}
+with open(user_managed, "wb") as f:
+    plistlib.dump(managed, f, fmt=plistlib.FMT_BINARY)
+PYEOF
+
     sudo defaults write "/Users/$USERNAME/Library/Preferences/com.apple.touristd.plist" seed-https://help.apple.com/osx/mac/10.12/whats-new -date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null || true
     sudo chown -R "$USERNAME:staff" "/Users/$USERNAME/Library"
+    sudo killall -u "$USERNAME" cfprefsd 2>/dev/null || true
 
-    echo "User '$USERNAME' created successfully (standard non-admin account, first-login Setup Assistant skipped)."
+    echo "User '$USERNAME' created successfully (standard non-admin account, macOS Setup Assistant skipped)."
 
 elif [ "$ACTION" = "delete" ]; then
     if ! id "$USERNAME" >/dev/null 2>&1; then
