@@ -29,6 +29,12 @@
     planSteps: [],
     job: { running: false, steps: [] },
     logs: [],
+    savedLogs: [],
+    logsDir: "",
+    viewingSavedLog: null, // { filename, lines }
+    postAction: "none",
+    powerOnlyOnSuccess: false,
+    powerCountdown: null,
     sse: null,
     activePreset: "recommended",
   };
@@ -93,6 +99,8 @@
     selected_ids: Array.from(appState.selectedIds),
     snap_cleanup: appState.snapCleanup,
     user_configs: appState.userConfigs,
+    post_action: appState.postAction,
+    power_only_on_success: appState.powerOnlyOnSuccess,
   });
 
   // --- Initialization & Defaults ---
@@ -562,16 +570,123 @@
       .join("");
   };
 
+  const renderPowerControls = () => {
+    document.querySelectorAll(".seg-btn[data-power]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.power === appState.postAction);
+    });
+    $("chkPowerOnlyOnSuccess").checked = Boolean(appState.powerOnlyOnSuccess);
+
+    const banner = $("powerCountdownBanner");
+    const cd = appState.powerCountdown;
+    if (cd && cd.seconds_left >= 0) {
+      const label = cd.action === "shutdown" ? "Shutting down computer" : "Putting computer into standby (sleep)";
+      $("powerCountdownText").textContent =
+        cd.seconds_left > 0 ? `⚡ ${label} in ${cd.seconds_left}s…` : `⚡ ${label} now…`;
+      const logName = appState.job?.current_log_file || appState.logsDir;
+      $("powerCountdownSub").textContent = logName
+        ? `Complete run log saved to: ${logName}`
+        : "Complete run log has been flushed to disk.";
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
+  };
+
+  const renderSavedLogs = () => {
+    const list = appState.savedLogs || [];
+    $("badgeSavedLogs").textContent = String(list.length);
+    if (appState.logsDir) {
+      $("logsDirPath").textContent = appState.logsDir;
+    }
+
+    const container = $("savedLogsList");
+    if (!list.length) {
+      container.innerHTML = `<div class="muted">No saved run logs yet. A log file is automatically created each time you run setup.</div>`;
+      return;
+    }
+
+    container.innerHTML = list
+      .map((item) => {
+        const isViewing = appState.viewingSavedLog?.filename === item.filename;
+        return `
+          <div class="saved-log-row ${isViewing ? "viewing" : ""}">
+            <div class="saved-log-meta">
+              <div class="saved-log-name">${esc(item.filename)}</div>
+              <div class="muted" style="font-size:12px;">
+                ${esc(item.modified)} · ${esc(item.size_human)} · ${esc(item.summary)}
+              </div>
+            </div>
+            <div class="saved-log-actions">
+              <button class="btn btn-ghost btn-sm" data-view-log="${esc(item.filename)}">${isViewing ? "Viewing" : "View"}</button>
+              <button class="btn btn-ghost btn-sm" data-dl-log="${esc(item.filename)}">Download</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+
+    container.querySelectorAll("[data-view-log]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const fname = btn.dataset.viewLog;
+        try {
+          const res = await fetch(`/api/logs/${encodeURIComponent(fname)}`, {
+            headers: { "X-CrossOS-Token": TOKEN },
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const text = await res.text();
+          appState.viewingSavedLog = { filename: fname, lines: text.split(/\r?\n/) };
+          renderLogs();
+          renderSavedLogs();
+          $("consoleBody").scrollIntoView({ behavior: "smooth", block: "center" });
+        } catch (err) {
+          toast(`Failed to load log: ${err.message}`, "err");
+        }
+      });
+    });
+
+    container.querySelectorAll("[data-dl-log]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fname = btn.dataset.dlLog;
+        window.location.href = `/api/logs/${encodeURIComponent(fname)}?download=1&token=${encodeURIComponent(TOKEN)}`;
+      });
+    });
+  };
+
+  const refreshSavedLogs = async () => {
+    try {
+      const res = await api("/api/logs");
+      appState.savedLogs = res.logs || [];
+      appState.logsDir = res.logs_dir || appState.logsDir;
+      renderSavedLogs();
+    } catch (err) {
+      toast(`Failed to refresh logs: ${err.message}`, "err");
+    }
+  };
+
   const renderLogs = () => {
     const filter = ($("logFilter").value || "").trim().toLowerCase();
-    const lines = filter ? appState.logs.filter((l) => l.toLowerCase().includes(filter)) : appState.logs;
+    const viewing = appState.viewingSavedLog;
+    const sourceLines = viewing ? viewing.lines : appState.logs;
+    const lines = filter ? sourceLines.filter((l) => l.toLowerCase().includes(filter)) : sourceLines;
     const body = $("consoleBody");
+
+    $("consoleHeading").textContent = viewing ? `Saved Log: ${viewing.filename}` : "Live Output Console";
+    $("btnBackToLive").classList.toggle("hidden", !viewing);
+
+    const logPill = $("activeLogFilePill");
+    if (!viewing && appState.job?.current_log_name) {
+      logPill.textContent = `Saved: ${appState.job.current_log_name}`;
+      logPill.title = appState.job.current_log_file || "";
+      logPill.classList.remove("hidden");
+    } else {
+      logPill.classList.add("hidden");
+    }
+
     body.textContent = lines.length ? lines.join("\n") : 'Ready. Click "Start Setup" to begin.';
-    $("logCount").textContent = `(${appState.logs.length} lines)`;
-    if ($("chkAutoScroll").checked) {
+    $("logCount").textContent = `(${sourceLines.length} lines)`;
+    if (!viewing && $("chkAutoScroll").checked) {
       body.scrollTop = body.scrollHeight;
     }
-    $("btnDownloadLog").classList.toggle("hidden", appState.logs.length === 0);
+    $("btnDownloadLog").classList.toggle("hidden", appState.logs.length === 0 && !appState.job?.current_log_name);
   };
 
   const updateCounters = () => {
@@ -623,6 +738,8 @@
     renderSnapSection();
     renderCatalog();
     renderUsers();
+    renderPowerControls();
+    renderSavedLogs();
     updateCounters();
   };
 
@@ -635,18 +752,26 @@
     es.addEventListener("init", (e) => {
       const payload = JSON.parse(e.data);
       appState.job = payload.job || { running: false, steps: [] };
+      if (appState.job.post_action) appState.postAction = appState.job.post_action;
+      if (appState.job.power_only_on_success != null) appState.powerOnlyOnSuccess = Boolean(appState.job.power_only_on_success);
+      appState.powerCountdown = appState.job.power_countdown || null;
       if (payload.logs && payload.logs.length) {
         appState.logs = payload.logs;
         renderLogs();
       }
+      renderPowerControls();
       renderPlanAndJob();
     });
 
     es.addEventListener("run_started", (e) => {
       appState.job = JSON.parse(e.data);
+      appState.viewingSavedLog = null;
+      appState.powerCountdown = null;
       appState.logs = [];
+      renderPowerControls();
       renderLogs();
       renderPlanAndJob();
+      refreshSavedLogs();
     });
 
     es.addEventListener("step_update", (e) => {
@@ -661,13 +786,34 @@
       const { line } = JSON.parse(e.data);
       appState.logs.push(line);
       if (appState.logs.length > 5000) appState.logs.shift();
-      renderLogs();
+      if (!appState.viewingSavedLog) renderLogs();
+    });
+
+    es.addEventListener("power_config", (e) => {
+      const cfg = JSON.parse(e.data);
+      appState.postAction = cfg.post_action || "none";
+      appState.powerOnlyOnSuccess = Boolean(cfg.power_only_on_success);
+      renderPowerControls();
+    });
+
+    es.addEventListener("power_countdown", (e) => {
+      appState.powerCountdown = JSON.parse(e.data);
+      renderPowerControls();
+    });
+
+    es.addEventListener("power_cancelled", (e) => {
+      const data = JSON.parse(e.data);
+      appState.powerCountdown = null;
+      renderPowerControls();
+      toast(data.message || "Power action cancelled");
     });
 
     es.addEventListener("run_finished", async (e) => {
       appState.job = JSON.parse(e.data);
       renderPlanAndJob();
-      toast("Setup finished — refreshing installed status…");
+      renderLogs();
+      await refreshSavedLogs();
+      toast("Setup finished — log saved to disk");
       await doRescan(true);
     });
   };
@@ -736,13 +882,58 @@
 
     $("btnRetryFailed").addEventListener("click", async () => {
       try {
-        const res = await api("/api/retry-failed", "POST", {});
+        const res = await api("/api/retry-failed", "POST", {
+          post_action: appState.postAction,
+          power_only_on_success: appState.powerOnlyOnSuccess,
+        });
         appState.job = res.job;
         renderPlanAndJob();
         toast("Retrying failed steps");
       } catch (err) {
         toast(`Retry failed: ${err.message}`, "err");
       }
+    });
+
+    // Post-run power action controls (sync immediately even while running)
+    const syncPowerConfig = async () => {
+      try {
+        await api("/api/power/config", "POST", {
+          post_action: appState.postAction,
+          power_only_on_success: appState.powerOnlyOnSuccess,
+        });
+      } catch (err) {
+        toast(`Failed to update power action: ${err.message}`, "err");
+      }
+    };
+
+    document.querySelectorAll(".seg-btn[data-power]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        appState.postAction = btn.dataset.power;
+        renderPowerControls();
+        await syncPowerConfig();
+      });
+    });
+
+    $("chkPowerOnlyOnSuccess").addEventListener("change", async (e) => {
+      appState.powerOnlyOnSuccess = e.target.checked;
+      await syncPowerConfig();
+    });
+
+    $("btnCancelPower").addEventListener("click", async () => {
+      await api("/api/power/cancel", "POST", {});
+    });
+
+    $("btnBackToLive").addEventListener("click", () => {
+      appState.viewingSavedLog = null;
+      renderLogs();
+      renderSavedLogs();
+    });
+
+    $("btnRefreshLogs").addEventListener("click", refreshSavedLogs);
+
+    $("btnOpenLogs").addEventListener("click", () => {
+      setStep(3);
+      setTimeout(() => $("savedLogsSection")?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
     });
 
     $("btnCancelRun").addEventListener("click", async () => {
@@ -763,6 +954,8 @@
         selected_ids: Array.from(appState.selectedIds),
         snap_cleanup: appState.snapCleanup,
         user_configs: appState.userConfigs,
+        post_action: appState.postAction,
+        power_only_on_success: appState.powerOnlyOnSuccess,
       };
       const blob = new Blob([JSON.stringify(profile, null, 2)], { type: "application/json" });
       const a = document.createElement("a");
@@ -783,6 +976,8 @@
         appState.selectedIds = new Set((parsed.selected_ids || []).filter((id) => validIds.has(id)));
         if (parsed.snap_cleanup) Object.assign(appState.snapCleanup, parsed.snap_cleanup);
         if (parsed.user_configs) Object.assign(appState.userConfigs, parsed.user_configs);
+        if (["none", "standby", "shutdown"].includes(parsed.post_action)) appState.postAction = parsed.post_action;
+        if (typeof parsed.power_only_on_success === "boolean") appState.powerOnlyOnSuccess = parsed.power_only_on_success;
         appState.activePreset = "custom";
         renderAll();
         toast("Imported setup profile JSON");
@@ -843,6 +1038,11 @@
       const snap = await api("/api/state");
       appState.data = snap;
       appState.job = snap.job || { running: false, steps: [] };
+      appState.savedLogs = snap.saved_logs || [];
+      appState.logsDir = snap.logs_dir || "";
+      if (appState.job.post_action) appState.postAction = appState.job.post_action;
+      if (appState.job.power_only_on_success != null) appState.powerOnlyOnSuccess = Boolean(appState.job.power_only_on_success);
+      appState.powerCountdown = appState.job.power_countdown || null;
       syncUserConfigDefaults(snap.users || [], snap.user_tasks || []);
       applyPreset("recommended", true);
       connectSSE();

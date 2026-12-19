@@ -26,6 +26,7 @@
       </div>
 
       <div class="topbar-actions">
+        <button class="btn btn-ghost btn-sm" id="btnOpenLogs" title="Jump to saved run logs">Logs <span class="step-badge" id="badgeSavedLogs">0</span></button>
         <button class="btn btn-ghost btn-sm" id="btnImportJson" title="Import setup profile JSON">Import JSON</button>
         <input type="file" id="fileImportJson" accept=".json,application/json" hidden />
         <button class="btn btn-ghost btn-sm" id="btnExportJson" title="Export current selections as JSON">Export JSON</button>
@@ -153,6 +154,34 @@
           </div>
         </div>
 
+        <!-- Post-Run Power Action Controls -->
+        <div class="power-card card">
+          <div class="power-left">
+            <div class="power-title">After Setup Finishes</div>
+            <p class="muted">Optional automatic power action with a 30-second cancellable countdown. Logs are always saved to disk first. Changeable even while running.</p>
+          </div>
+          <div class="power-controls">
+            <div class="segmented" role="radiogroup" aria-label="Post-run power action">
+              <button type="button" class="seg-btn active" data-power="none">Keep On</button>
+              <button type="button" class="seg-btn" data-power="standby">Standby / Sleep</button>
+              <button type="button" class="seg-btn" data-power="shutdown">Shut Down</button>
+            </div>
+            <label class="toggle-inline">
+              <input type="checkbox" id="chkPowerOnlyOnSuccess" />
+              <span>Only if all steps succeed</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Active Power Action Countdown Banner -->
+        <div class="power-countdown-banner hidden" id="powerCountdownBanner">
+          <div>
+            <strong id="powerCountdownText">Shutting down in 30s…</strong>
+            <div class="muted" id="powerCountdownSub">The full run log has been saved to disk.</div>
+          </div>
+          <button class="btn btn-danger" id="btnCancelPower">Cancel Power Action</button>
+        </div>
+
         <div class="progress-wrap hidden" id="progressWrap">
           <div class="progress-meta">
             <span id="progressText">0 / 0 completed</span>
@@ -177,10 +206,12 @@
           <div class="console-header">
             <div class="console-title">
               <span class="dot" id="consoleDot"></span>
-              <span>Live Output Console</span>
+              <span id="consoleHeading">Live Output Console</span>
               <span class="muted" id="logCount">(0 lines)</span>
+              <span class="pill pill-muted hidden" id="activeLogFilePill"></span>
             </div>
             <div class="console-controls">
+              <button class="btn btn-ghost btn-sm hidden" id="btnBackToLive">Back to Live</button>
               <input type="search" id="logFilter" class="console-filter" placeholder="Filter logs…" />
               <label class="toggle-inline">
                 <input type="checkbox" id="chkAutoScroll" checked />
@@ -189,6 +220,20 @@
             </div>
           </div>
           <pre class="console-body" id="consoleBody">Ready. Click "Start Setup" to begin.</pre>
+        </div>
+
+        <!-- Saved Run Logs History -->
+        <div class="card saved-logs-card" id="savedLogsSection">
+          <div class="card-header" style="margin-bottom:10px;">
+            <div>
+              <h2>Saved Run Logs</h2>
+              <p class="muted">Every run is automatically saved to <code id="logsDirPath">logs/</code> so you can inspect or download it at any time — even after a shutdown or reboot.</p>
+            </div>
+            <button class="btn btn-ghost btn-sm" id="btnRefreshLogs">↻ Refresh</button>
+          </div>
+          <div class="saved-logs-list" id="savedLogsList">
+            <div class="muted">No saved run logs yet.</div>
+          </div>
         </div>
       </section>
     </main>

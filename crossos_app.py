@@ -33,9 +33,98 @@ import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
+LOGS_DIR = REPO_ROOT / "logs"
+LOG_FILENAME_RE = re.compile(r"^crossos_run_[0-9]{8}_[0-9]{6}(?:_[0-9]+)?\.log$")
+VALID_POWER_ACTIONS = ("none", "standby", "shutdown")
+
+
+def ensure_logs_dir() -> Path:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if OS_KEY != "windows":
+        try:
+            os.chmod(LOGS_DIR, 0o755)
+        except OSError:
+            pass
+    return LOGS_DIR
+
+
+def list_saved_logs() -> list[dict]:
+    """Return metadata for all persisted run logs in LOGS_DIR (newest first)."""
+    if not LOGS_DIR.exists():
+        return []
+    entries = []
+    for p in sorted(LOGS_DIR.glob("crossos_run_*.log"), key=lambda x: x.stat().st_mtime, reverse=True):
+        if not LOG_FILENAME_RE.match(p.name):
+            continue
+        try:
+            st = p.stat()
+            summary = ""
+            # Read tail of file to extract summary line quickly
+            with p.open("rb") as fh:
+                if st.st_size > 4096:
+                    fh.seek(-4096, os.SEEK_END)
+                tail = fh.read().decode("utf-8", errors="replace")
+            for line in reversed(tail.splitlines()):
+                if "SUMMARY:" in line:
+                    summary = line.split("SUMMARY:", 1)[1].strip()
+                    break
+            entries.append({
+                "filename": p.name,
+                "path": str(p),
+                "size_bytes": st.st_size,
+                "size_human": format_bytes(st.st_size),
+                "modified": datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                "summary": summary or "In progress / incomplete",
+            })
+        except OSError:
+            pass
+    return entries[:100]
+
+
+def execute_os_power_action(action: str) -> tuple[bool, str]:
+    """Trigger system standby (sleep) or shutdown (power off) for the current OS."""
+    if action not in ("standby", "shutdown"):
+        return False, f"Invalid power action: {action}"
+    try:
+        if OS_KEY == "windows":
+            if action == "shutdown":
+                rc, out, err = run_quick(["shutdown", "/s", "/t", "5", "/c", "CrossOS Setup completed."], timeout=10)
+                return rc == 0, (out or err or "Windows shutdown scheduled (5s).")
+            # Use .NET SetSuspendState('Suspend') so Windows sleeps instead of hibernating
+            ps = "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return True, "Windows standby (sleep) initiated."
+        if OS_KEY == "linux":
+            if action == "shutdown":
+                cmd = ["systemctl", "poweroff"] if shutil.which("systemctl") else ["shutdown", "-h", "now"]
+                subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return True, f"Linux shutdown initiated ({' '.join(cmd)})."
+            cmd = ["systemctl", "suspend"] if shutil.which("systemctl") else ["pm-suspend"]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True, f"Linux standby (sleep) initiated ({' '.join(cmd)})."
+        # macOS
+        if action == "shutdown":
+            rc, _, _ = run_quick(["sudo", "-n", "shutdown", "-h", "now"], timeout=5)
+            if rc == 0:
+                return True, "macOS shutdown initiated via sudo shutdown."
+            subprocess.Popen(
+                ["osascript", "-e", 'tell app "System Events" to shut down'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True, "macOS shutdown initiated via System Events."
+        subprocess.Popen(["pmset", "sleepnow"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True, "macOS standby (sleep) initiated via pmset sleepnow."
+    except Exception as exc:
+        return False, f"Failed to execute power action '{action}': {exc}"
 
 
 # ---------------------------------------------------------------------------
@@ -1508,6 +1597,13 @@ class JobRunner:
         self.subscribers: list[queue.Queue] = []
         self._active_proc: subprocess.Popen | None = None
         self._inhibitor = SleepInhibitor()
+        self.current_log_file: str = ""
+        self._log_fh = None
+        self.post_action: str = "none"
+        self.power_only_on_success: bool = False
+        self.power_countdown: dict | None = None
+        self._power_cancel_event = threading.Event()
+        self._sys_meta: dict = {}
 
     def subscribe(self) -> queue.Queue:
         q: queue.Queue = queue.Queue(maxsize=500)
@@ -1532,6 +1628,51 @@ class JobRunner:
             for q in dead:
                 self.subscribers.remove(q)
 
+    def _open_run_log(self, sys_info: dict, step_count: int) -> str:
+        logs_dir = ensure_logs_dir()
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        candidate = logs_dir / f"crossos_run_{ts}.log"
+        suffix = 1
+        while candidate.exists():
+            candidate = logs_dir / f"crossos_run_{ts}_{suffix}.log"
+            suffix += 1
+        fh = candidate.open("w", encoding="utf-8", errors="replace", buffering=1)
+        header_lines = [
+            "========================================================================",
+            f"CrossOS Setup Run Log  (Control Center v{APP_VERSION})",
+            f"Started:      {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"OS:           {sys_info.get('os_pretty', OS_KEY)} ({sys_info.get('arch', '')})",
+            f"GPU:          {sys_info.get('gpu', '')}",
+            f"Admin User:   {sys_info.get('current_user', '')}",
+            f"Steps:        {step_count}",
+            f"Post-Action:  {self.post_action} (only_on_success={self.power_only_on_success})",
+            "========================================================================",
+            "",
+        ]
+        fh.write("\n".join(header_lines))
+        fh.flush()
+        with self._lock:
+            self._log_fh = fh
+            self.current_log_file = str(candidate)
+        return str(candidate)
+
+    def _close_run_log(self, summary_lines: list[str] | None = None) -> None:
+        with self._lock:
+            fh = self._log_fh
+            self._log_fh = None
+        if fh is not None:
+            try:
+                if summary_lines:
+                    fh.write("\n" + "\n".join(summary_lines) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
     def log(self, line: str, step_id: str = "") -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         entry = f"[{ts}] {line}"
@@ -1539,7 +1680,39 @@ class JobRunner:
             self.logs.append(entry)
             if len(self.logs) > 8000:
                 self.logs = self.logs[-6000:]
+            fh = self._log_fh
+        if fh is not None:
+            try:
+                fh.write(entry + "\n")
+                fh.flush()
+            except Exception:
+                pass
         self.emit("log", {"line": entry, "step_id": step_id})
+
+    def set_power_config(self, action: str, only_on_success: bool | None = None) -> tuple[bool, str]:
+        act = (action or "none").strip().lower()
+        if act not in VALID_POWER_ACTIONS:
+            return False, f"Invalid power action '{action}'. Use none, standby, or shutdown."
+        with self._lock:
+            self.post_action = act
+            if only_on_success is not None:
+                self.power_only_on_success = bool(only_on_success)
+            if act == "none" and self.power_countdown is not None:
+                self._power_cancel_event.set()
+        self.emit("power_config", {
+            "post_action": self.post_action,
+            "power_only_on_success": self.power_only_on_success,
+        })
+        if self.running:
+            self.log(f"Post-run power action updated to: {self.post_action} (only_on_success={self.power_only_on_success})")
+        return True, "Updated"
+
+    def cancel_power_action(self) -> None:
+        self._power_cancel_event.set()
+        with self._lock:
+            self.power_countdown = None
+        self.emit("power_cancelled", {"message": "Post-run power action cancelled by user."})
+        self.log("Post-run power action cancelled by user.")
 
     def get_state(self) -> dict:
         with self._lock:
@@ -1549,14 +1722,34 @@ class JobRunner:
                 "cancel_requested": self.cancel_requested,
                 "steps": public_steps,
                 "log_count": len(self.logs),
+                "current_log_file": self.current_log_file,
+                "current_log_name": Path(self.current_log_file).name if self.current_log_file else "",
+                "post_action": self.post_action,
+                "power_only_on_success": self.power_only_on_success,
+                "power_countdown": self.power_countdown,
             }
 
-    def start_plan(self, steps: list[dict]) -> tuple[bool, str]:
+    def start_plan(
+        self,
+        steps: list[dict],
+        sys_info: dict | None = None,
+        post_action: str | None = None,
+        power_only_on_success: bool | None = None,
+    ) -> tuple[bool, str]:
         with self._lock:
             if self.running:
                 return False, "A setup job is already running."
+            if post_action is not None:
+                act = post_action.strip().lower()
+                if act in VALID_POWER_ACTIONS:
+                    self.post_action = act
+            if power_only_on_success is not None:
+                self.power_only_on_success = bool(power_only_on_success)
             self.running = True
             self.cancel_requested = False
+            self.power_countdown = None
+            self._power_cancel_event.clear()
+            self._sys_meta = dict(sys_info or {})
             self.logs = []
             self.steps = []
             for s in steps:
@@ -1570,14 +1763,24 @@ class JobRunner:
         t.start()
         return True, "Started"
 
-    def retry_failed(self) -> tuple[bool, str]:
+    def retry_failed(
+        self,
+        sys_info: dict | None = None,
+        post_action: str | None = None,
+        power_only_on_success: bool | None = None,
+    ) -> tuple[bool, str]:
         with self._lock:
             if self.running:
                 return False, "A setup job is already running."
             failed_steps = [dict(s) for s in self.steps if s.get("status") in ("failed", "cancelled")]
             if not failed_steps:
                 return False, "No failed steps to retry."
-        return self.start_plan(failed_steps)
+        return self.start_plan(
+            failed_steps,
+            sys_info=sys_info,
+            post_action=post_action,
+            power_only_on_success=power_only_on_success,
+        )
 
     def cancel(self) -> None:
         with self._lock:
@@ -1978,15 +2181,45 @@ if ($sid -and (Test-Path ("Registry::HKEY_USERS\\" + $sid))) {{
         while not stop_event.wait(45):
             run_quick(["sudo", "-n", "true"], timeout=5)
 
+    def _trigger_post_power_action(self, action: str) -> None:
+        countdown_s = 30
+        self._power_cancel_event.clear()
+        self.log(f"Post-run power action '{action}' will execute in {countdown_s} seconds (cancellable in UI)...")
+        for rem in range(countdown_s, 0, -1):
+            if self._power_cancel_event.is_set():
+                with self._lock:
+                    self.power_countdown = None
+                return
+            with self._lock:
+                self.power_countdown = {"action": action, "seconds_left": rem}
+            self.emit("power_countdown", {"action": action, "seconds_left": rem})
+            if self._power_cancel_event.wait(1.0):
+                with self._lock:
+                    self.power_countdown = None
+                return
+
+        with self._lock:
+            self.power_countdown = {"action": action, "seconds_left": 0}
+        self.emit("power_countdown", {"action": action, "seconds_left": 0})
+        ok, msg = execute_os_power_action(action)
+        self.log(f"Power action ({action}): {msg}")
+        if not ok:
+            with self._lock:
+                self.power_countdown = None
+            self.emit("power_cancelled", {"message": msg})
+
     def _run_worker(self) -> None:
         self._inhibitor.start()
         stop_ka = threading.Event()
         ka_thread = threading.Thread(target=self._sudo_keepalive_loop, args=(stop_ka,), daemon=True)
         ka_thread.start()
 
+        log_path = self._open_run_log(self._sys_meta, len(self.steps))
         self.emit("run_started", self.get_state())
         self.log(f"=== CrossOS Setup started ({len(self.steps)} steps) ===")
+        self.log(f"Persistent log file: {log_path}")
 
+        run_t0 = time.monotonic()
         try:
             for idx, step in enumerate(self.steps):
                 if self.cancel_requested:
@@ -2020,10 +2253,50 @@ if ($sid -and (Test-Path ("Registry::HKEY_USERS\\" + $sid))) {{
         finally:
             stop_ka.set()
             self._inhibitor.stop()
+            total_s = round(time.monotonic() - run_t0, 1)
+            done_n = sum(1 for s in self.steps if s.get("status") == "done")
+            fail_n = sum(1 for s in self.steps if s.get("status") == "failed")
+            canc_n = sum(1 for s in self.steps if s.get("status") == "cancelled")
+
+            summary_lines = [
+                "========================================================================",
+                f"Finished:     {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} (total {total_s}s)",
+                f"SUMMARY:      {done_n} succeeded, {fail_n} failed, {canc_n} cancelled (of {len(self.steps)} steps)",
+                "------------------------------------------------------------------------",
+            ]
+            for idx, s in enumerate(self.steps, 1):
+                summary_lines.append(
+                    f"  {idx:02d}. [{str(s.get('status', '')).upper():9s}] exit={s.get('exit_code')} ({s.get('duration_s')}s)  {s.get('title')}"
+                )
+            summary_lines.append("========================================================================")
+
+            self.log(f"=== CrossOS Setup finished ({done_n} ok, {fail_n} failed, {canc_n} cancelled in {total_s}s) ===")
+            self.log(f"Log saved to: {log_path}")
+
             with self._lock:
                 self.running = False
-            self.log("=== CrossOS Setup finished ===")
+                action = self.post_action
+                only_ok = self.power_only_on_success
+                was_cancelled = self.cancel_requested
+
+            should_power = (
+                action in ("standby", "shutdown")
+                and not was_cancelled
+                and (not only_ok or fail_n == 0)
+            )
+            if action in ("standby", "shutdown") and not should_power:
+                reason = "run was cancelled" if was_cancelled else "one or more steps failed and 'Only if all succeed' is enabled"
+                self.log(f"Skipping post-run power action '{action}' because {reason}.")
+                summary_lines.append(f"Power Action: skipped ({reason})")
+            elif should_power:
+                summary_lines.append(f"Power Action: scheduled '{action}' (30s countdown)")
+
+            # Flush & fsync log completely BEFORE any standby/shutdown occurs!
+            self._close_run_log(summary_lines)
             self.emit("run_finished", self.get_state())
+
+            if should_power:
+                threading.Thread(target=self._trigger_post_power_action, args=(action,), daemon=True).start()
 
 
 # ---------------------------------------------------------------------------
@@ -2060,6 +2333,8 @@ class CrossOSState:
             "users": self.users,
             "user_tasks": self.user_tasks,
             "job": self.runner.get_state(),
+            "saved_logs": list_saved_logs(),
+            "logs_dir": str(LOGS_DIR),
         }
 
 
@@ -2141,13 +2416,43 @@ def make_handler(state: CrossOSState):
                     return
 
                 if route == "/api/log":
-                    text = "\n".join(state.runner.logs).encode("utf-8")
+                    if state.runner.current_log_file and Path(state.runner.current_log_file).is_file():
+                        p = Path(state.runner.current_log_file)
+                        text = p.read_bytes()
+                        dl_name = p.name
+                    else:
+                        text = "\n".join(state.runner.logs).encode("utf-8")
+                        dl_name = "crossos-setup.log"
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
-                    self.send_header("Content-Disposition", 'attachment; filename="crossos-setup.log"')
+                    self.send_header("Content-Disposition", f'attachment; filename="{dl_name}"')
                     self.send_header("Content-Length", str(len(text)))
                     self.end_headers()
                     self.wfile.write(text)
+                    return
+
+                if route == "/api/logs":
+                    self._send_json({"logs_dir": str(LOGS_DIR), "logs": list_saved_logs()})
+                    return
+
+                if route.startswith("/api/logs/"):
+                    fname = urllib.parse.unquote(route[len("/api/logs/"):])
+                    if not LOG_FILENAME_RE.match(fname):
+                        self._send_json({"error": "Invalid log filename"}, status=400)
+                        return
+                    target = (LOGS_DIR / fname).resolve()
+                    if target.parent != LOGS_DIR.resolve() or not target.is_file():
+                        self._send_json({"error": "Log file not found"}, status=404)
+                        return
+                    data = target.read_bytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    if (qs.get("download") or ["0"])[0] == "1":
+                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
 
                 if route == "/api/events":
@@ -2212,13 +2517,35 @@ def make_handler(state: CrossOSState):
                 if not steps:
                     self._send_json({"error": "No steps selected."}, status=400)
                     return
-                ok, msg = state.runner.start_plan(steps)
+                ok, msg = state.runner.start_plan(
+                    steps,
+                    sys_info=state.sys_info,
+                    post_action=body.get("post_action"),
+                    power_only_on_success=body.get("power_only_on_success"),
+                )
                 self._send_json({"ok": ok, "message": msg, "job": state.runner.get_state()}, status=200 if ok else 409)
                 return
 
             if route == "/api/retry-failed":
-                ok, msg = state.runner.retry_failed()
+                ok, msg = state.runner.retry_failed(
+                    sys_info=state.sys_info,
+                    post_action=body.get("post_action"),
+                    power_only_on_success=body.get("power_only_on_success"),
+                )
                 self._send_json({"ok": ok, "message": msg, "job": state.runner.get_state()}, status=200 if ok else 409)
+                return
+
+            if route == "/api/power/config":
+                ok, msg = state.runner.set_power_config(
+                    body.get("post_action", "none"),
+                    body.get("power_only_on_success"),
+                )
+                self._send_json({"ok": ok, "message": msg, "job": state.runner.get_state()}, status=200 if ok else 400)
+                return
+
+            if route == "/api/power/cancel":
+                state.runner.cancel_power_action()
+                self._send_json({"ok": True, "job": state.runner.get_state()})
                 return
 
             if route == "/api/cancel":

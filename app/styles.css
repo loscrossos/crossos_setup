@@ -783,6 +783,131 @@ html, body {
   word-break: break-all;
 }
 
+/* Post-Run Power Controls */
+.power-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 14px 18px;
+}
+
+.power-title {
+  font-weight: 700;
+  font-size: 14px;
+  margin-bottom: 2px;
+}
+
+.power-controls {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  gap: 3px;
+}
+
+.seg-btn {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.seg-btn:hover {
+  color: var(--text);
+}
+
+.seg-btn.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.seg-btn[data-power="shutdown"].active {
+  background: var(--red);
+}
+
+.seg-btn[data-power="standby"].active {
+  background: var(--amber);
+  color: #111827;
+}
+
+.power-countdown-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 14px 18px;
+  margin-bottom: 14px;
+  border-radius: var(--radius);
+  background: var(--red-soft);
+  border: 1px solid color-mix(in srgb, var(--red) 60%, transparent);
+  font-size: 14px;
+}
+
+/* Saved Run Logs */
+.saved-logs-card {
+  margin-top: 16px;
+}
+
+.saved-logs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.saved-log-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.saved-log-row.viewing {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.saved-log-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.saved-log-name {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.saved-log-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 /* Live Console */
 .console-card {
   border-radius: var(--radius);
