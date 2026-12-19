@@ -37,7 +37,7 @@ import tarfile
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
@@ -1798,6 +1798,96 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
     return tweaks
 
 
+def get_user_privacy_catalog() -> list[dict]:
+    """OS-specific privacy & first-login onboarding options that can be disabled/skipped per user."""
+    if OS_KEY == "windows":
+        return [
+            {
+                "id": "win_skip_oobe_privacy",
+                "name": "Skip First-Login Privacy & Welcome Wizard",
+                "description": "Bypasses Windows first-login OOBE privacy prompts (DisablePrivacyExperience=1) and disables 'Let's finish setting up' / Welcome Experience.",
+                "default_disabled": True,
+            },
+            {
+                "id": "win_disable_ads_telemetry",
+                "name": "Disable Advertising ID, Tailored Experiences & Feedback",
+                "description": "Turns off Windows Advertising ID, tailored diagnostic ads, feedback popups, and minimizes telemetry (AllowTelemetry=0).",
+                "default_disabled": True,
+            },
+            {
+                "id": "win_disable_location",
+                "name": "Disable Location Services",
+                "description": "Sets location consent to Deny so Windows and apps cannot track device location.",
+                "default_disabled": True,
+            },
+            {
+                "id": "win_disable_speech_inking",
+                "name": "Disable Online Speech, Inking & Typing Personalization",
+                "description": "Stops cloud speech recognition and implicit typing/inking dictionary harvesting.",
+                "default_disabled": True,
+            },
+            {
+                "id": "win_disable_activity_tracking",
+                "name": "Disable App Launch Tracking & Activity History",
+                "description": "Disables Start_TrackProgs and Windows Activity History / Timeline upload.",
+                "default_disabled": True,
+            },
+        ]
+    if OS_KEY == "macos":
+        return [
+            {
+                "id": "mac_skip_setup_assistant",
+                "name": "Skip Setup Assistant & MiniBuddy (Apple ID / Age / Liquid Glass)",
+                "description": "Marks Setup Assistant panes completed for this user so login lands directly on the desktop.",
+                "default_disabled": True,
+            },
+            {
+                "id": "mac_disable_siri",
+                "name": "Disable Siri & Ask Siri Suggestions",
+                "description": "Disables Siri assistant, menu bar icon, and Siri voice trigger for this user.",
+                "default_disabled": True,
+            },
+            {
+                "id": "mac_disable_analytics_ads",
+                "name": "Disable Personalized Ads & Diagnostics Prompts",
+                "description": "Disables Apple Personalized Advertising (AdLib) and crash/diagnostics upload prompts.",
+                "default_disabled": True,
+            },
+            {
+                "id": "mac_disable_intelligence_spotlight",
+                "name": "Disable Apple Intelligence Auto-Opt-In & Spotlight Suggestions",
+                "description": "Disables cloud Siri/Spotlight web lookup and Apple Intelligence automatic opt-in.",
+                "default_disabled": True,
+            },
+            {
+                "id": "mac_disable_screentime",
+                "name": "Disable Screen Time Tracking",
+                "description": "Marks Screen Time setup skipped and disables Screen Time tracking prompts.",
+                "default_disabled": True,
+            },
+        ]
+    return [
+        {
+            "id": "lin_skip_welcome_tour",
+            "name": "Skip First-Login Welcome Wizard / Initial Setup",
+            "description": "Marks GNOME Initial Setup / Welcome Tour completed so login lands straight on the desktop.",
+            "default_disabled": True,
+        },
+        {
+            "id": "lin_disable_telemetry",
+            "name": "Disable Telemetry, Crash Reports & Usage Stats",
+            "description": "Opts out of Ubuntu Report, KDE User Feedback (level 0), and GNOME technical problem/usage reporting.",
+            "default_disabled": True,
+        },
+        {
+            "id": "lin_disable_location_recent",
+            "name": "Disable Location Services & Recent Files Tracking",
+            "description": "Turns off GNOME Location Services and recent-file history tracking.",
+            "default_disabled": True,
+        },
+    ]
+
+
 def get_user_tasks_catalog(sys_info: dict) -> list[dict]:
     """Per-user selectable scripts shown under each user card (OS tweaks & wallpaper have dedicated controls)."""
     tasks = [
@@ -2139,6 +2229,52 @@ def apply_avatar_immediately(username: str, avatar_path: str, users: list[dict])
         "_exec": {"type": "mac_user_avatar", "username": username, "home": uinfo.get("home") or f"/Users/{username}", "avatar_path": avatar_path},
     })
     return rc == 0, ("User picture updated." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set user picture."))
+
+
+def apply_user_privacy_immediately(username: str, privacy_options: list[str], users: list[dict]) -> tuple[bool, str]:
+    """Apply selected OS-specific privacy & first-login skip options immediately for a single user."""
+    uinfo = next((u for u in users if u["username"] == username), None)
+    if not uinfo:
+        return False, f"User '{username}' not found."
+    opts = [p for p in (privacy_options or []) if isinstance(p, str) and p.strip()]
+    if not opts:
+        return False, "Select at least one privacy option to apply."
+    temp_runner = JobRunner()
+    if OS_KEY == "windows":
+        rc = temp_runner._execute_win_user_tasks(
+            {
+                "username": username,
+                "tasks": [],
+                "tweak_overrides": {},
+                "privacy_options": opts,
+                "avatar_path": "",
+                "wallpaper_path": "",
+                "git_name": "",
+                "git_email": "",
+                "is_current": bool(uinfo.get("is_current")),
+                "profile_exists": bool(uinfo.get("profile_exists")),
+                "home": uinfo.get("home") or "",
+                "sid": uinfo.get("sid") or "",
+            },
+            "instant_priv",
+        )
+        msg = (
+            f"Applied {len(opts)} Windows privacy option(s) for '{username}'."
+            if uinfo.get("is_current")
+            else f"Applied machine OOBE skip & staged {len(opts)} Windows privacy option(s) for '{username}' (applies on login)."
+        )
+        return rc == 0, (msg if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to apply privacy options."))
+    if OS_KEY == "linux":
+        rc = temp_runner._execute_step({
+            "id": "instant_priv",
+            "_exec": {"type": "lin_user_privacy", "username": username, "home": uinfo.get("home") or f"/home/{username}", "privacy_options": opts},
+        })
+        return rc == 0, (f"Applied {len(opts)} Linux privacy option(s) for '{username}'." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to apply privacy options."))
+    rc = temp_runner._execute_step({
+        "id": "instant_priv",
+        "_exec": {"type": "mac_user_privacy", "username": username, "home": uinfo.get("home") or f"/Users/{username}", "privacy_options": opts},
+    })
+    return rc == 0, (f"Applied {len(opts)} macOS privacy option(s) for '{username}'." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to apply privacy options."))
 
 
 def set_user_role(username: str, make_admin: bool, users: list[dict]) -> tuple[bool, str]:
@@ -2532,6 +2668,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             continue
         uinfo = user_map[uname]
         tasks = list(cfg.get("tasks") or [])
+        privacy_options = [p for p in (cfg.get("privacy_options") or []) if isinstance(p, str) and p.strip()]
         avatar_path = (cfg.get("avatar_path") or "").strip()
         wallpaper_path = (cfg.get("wallpaper_path") or "").strip()
         git_name = (cfg.get("git_name") or "").strip()
@@ -2539,12 +2676,14 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
         raw_overrides = cfg.get("tweak_overrides") or {}
         active_overrides = {k: v for k, v in raw_overrides.items() if v in ("enable", "disable")}
 
-        if not tasks and not avatar_path and not wallpaper_path and not active_overrides and not git_name and not git_email:
+        if not tasks and not privacy_options and not avatar_path and not wallpaper_path and not active_overrides and not git_name and not git_email:
             continue
 
         if OS_KEY == "windows":
             mode = "Immediate" if uinfo.get("is_current") else "First Login"
             parts = list(tasks)
+            if privacy_options:
+                parts.append(f"{len(privacy_options)} privacy option(s)")
             if git_name or git_email:
                 parts.append("git identity")
             if avatar_path:
@@ -2560,14 +2699,15 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                 "target": f"User: {uname}",
                 "mode": mode,
                 "command_preview": (
-                    f"Run tasks/git/overrides/avatar/wallpaper now for active user '{uname}'"
+                    f"Run tasks/privacy/git/overrides/avatar/wallpaper now for active user '{uname}'"
                     if mode == "Immediate"
-                    else f"Stage C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}.bat + RunOnce hook for '{uname}'"
+                    else f"Stage C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}.bat + OOBE/privacy policies for '{uname}'"
                 ),
                 "_exec": {
                     "type": "win_user_tasks",
                     "username": uname,
                     "tasks": tasks,
+                    "privacy_options": privacy_options,
                     "tweak_overrides": active_overrides,
                     "avatar_path": avatar_path,
                     "wallpaper_path": wallpaper_path,
@@ -2590,6 +2730,16 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
                     "_exec": {"type": "lin_user_task", "username": uname, "home": home, "task": tid},
+                })
+            if privacy_options:
+                steps.append({
+                    "id": f"user_lin_{uname}_privacy",
+                    "title": f"User '{uname}': Privacy & First-Login Hardening ({len(privacy_options)} option(s))",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Apply Linux privacy options for {uname}: {', '.join(privacy_options)}",
+                    "_exec": {"type": "lin_user_privacy", "username": uname, "home": home, "privacy_options": privacy_options},
                 })
             if git_name or git_email:
                 steps.append({
@@ -2643,6 +2793,16 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
                     "_exec": {"type": "mac_user_task", "username": uname, "home": home, "task": tid},
+                })
+            if privacy_options:
+                steps.append({
+                    "id": f"user_mac_{uname}_privacy",
+                    "title": f"User '{uname}': Privacy & Setup Hardening ({len(privacy_options)} option(s))",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Apply macOS privacy options for {uname}: {', '.join(privacy_options)}",
+                    "_exec": {"type": "mac_user_privacy", "username": uname, "home": home, "privacy_options": privacy_options},
                 })
             if git_name or git_email:
                 steps.append({
@@ -3190,6 +3350,44 @@ echo "Snap completely removed and blocked."
                 return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
             return 0
 
+        if stype == "lin_user_privacy":
+            uname = spec["username"]
+            home = spec["home"]
+            opts = set(spec.get("privacy_options") or [])
+            lines = ["set -e", f'mkdir -p "{home}/.config"']
+            if "lin_skip_welcome_tour" in opts:
+                lines.extend([
+                    f'printf "yes\\n" > "{home}/.config/gnome-initial-setup-done"',
+                    f'chown "{uname}:{uname}" "{home}/.config/gnome-initial-setup-done" 2>/dev/null || chown "{uname}" "{home}/.config/gnome-initial-setup-done"',
+                    f'mkdir -p "{home}/.config/autostart"',
+                    f'printf "[Desktop Entry]\\nHidden=true\\n" > "{home}/.config/autostart/ubuntu-report.desktop"',
+                    f'chown -R "{uname}:{uname}" "{home}/.config/autostart" 2>/dev/null || true',
+                    f'echo "Skipped GNOME/Linux first-login welcome tour for {uname}"',
+                ])
+            if "lin_disable_telemetry" in opts:
+                lines.extend([
+                    f'command -v ubuntu-report >/dev/null 2>&1 && sudo -H -u "{uname}" ubuntu-report -f send no 2>/dev/null || true',
+                    f'if command -v gsettings >/dev/null 2>&1; then',
+                    f'  sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.privacy report-technical-problems false 2>/dev/null || true',
+                    f'  sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.privacy send-software-usage-stats false 2>/dev/null || true',
+                    f'fi',
+                    f'KWC=$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)',
+                    f'if [ -n "$KWC" ]; then',
+                    f'  sudo -H -u "{uname}" "$KWC" --file "{home}/.config/PlasmaUserFeedback" --group Global --key FeedbackLevel 0',
+                    f'fi',
+                    f'echo "Disabled Linux telemetry/feedback for {uname}"',
+                ])
+            if "lin_disable_location_recent" in opts:
+                lines.extend([
+                    f'if command -v gsettings >/dev/null 2>&1; then',
+                    f'  sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.system.location enabled false 2>/dev/null || true',
+                    f'  sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.privacy remember-recent-files false 2>/dev/null || true',
+                    f'  sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.privacy remove-old-temp-files true 2>/dev/null || true',
+                    f'fi',
+                    f'echo "Disabled Linux location & recent-files tracking for {uname}"',
+                ])
+            return self._run_subprocess(["bash", "-c", "\n".join(lines)], sid)
+
         if stype == "lin_user_avatar":
             uname = spec["username"]
             home = spec["home"]
@@ -3339,6 +3537,84 @@ echo "Applied os_dark_mode=disable for {uname}"
                 script = str(REPO_ROOT / "mac" / "user_dev_install.sh")
                 return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
             return 0
+
+        if stype == "mac_user_privacy":
+            uname = spec["username"]
+            home = spec.get("home") or f"/Users/{uname}"
+            opts = set(spec.get("privacy_options") or [])
+            admin_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+            lines = [
+                f'sudo createhomedir -c -u "{uname}" >/dev/null 2>&1 || true',
+                f'sudo mkdir -p "{home}/Library/Preferences"',
+                f'sudo chown -R "{uname}:staff" "{home}/Library" 2>/dev/null || true',
+            ]
+            if "mac_skip_setup_assistant" in opts:
+                lines.append(f"""
+OS_VER="$(sw_vers -productVersion 2>/dev/null || echo "26.0")"
+OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "25A000")"
+sudo python3 - "/Users/{admin_u}/Library/Preferences/com.apple.SetupAssistant.plist" "{home}/Library/Preferences/com.apple.SetupAssistant.plist" "{home}/Library/Preferences/com.apple.SetupAssistant.managed.plist" "$OS_VER" "$OS_BUILD" << 'PYEOF'
+import os, plistlib, re, sys
+admin_plist, user_plist, user_managed, os_ver, os_build = sys.argv[1:6]
+data = {{}}
+SAFE = re.compile(r"^(DidSee|LastSeen|LastPrelogin|Skip|MiniBuddy|GestureMovieSeen|RunNonInteractive|PreviousSystem|PreviousBuild)")
+if os.path.isfile(admin_plist):
+    try:
+        with open(admin_plist, "rb") as f:
+            for k, v in plistlib.load(f).items():
+                if SAFE.match(k) and isinstance(v, (bool, int, str)):
+                    data[k] = v
+    except Exception:
+        pass
+for k in ["DidSeeCloudSetup","DidSeeAppleAccountSetup","DidSeeAppleIDSetup","DidSeeSiriSetup","DidSeePrivacy","DidSeeAppearanceSetup","DidSeeLiquidGlassSetup","DidSeeStyleSetup","DidSeeAgeGroupSetup","DidSeeAgeAssuranceSetup","DidSeeTouchIDSetup","DidSeeScreenTime","DidSeeIntelligence","DidSeeSetupComplete","SkipCloudSetup","SkipFirstLoginOptimization","RunNonInteractive","MiniBuddyLaunchedPostMigration"]:
+    data[k] = True
+data["MiniBuddyShouldLaunchToResumeSetup"] = False
+data["GestureMovieSeen"] = "none"
+data["LastSeenCloudProductVersion"] = os_ver
+data["LastSeenBuddyBuildVersion"] = os_build
+data["LastPreloginTasksPerformedVersion"] = os_ver
+data["LastPreloginTasksPerformedBuild"] = os_build
+with open(user_plist, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+with open(user_managed, "wb") as f:
+    plistlib.dump({{"SkipCloudSetup": True, "SkipSetupItems": ["Welcome","AppleID","AppleAccount","AgeAssurance","AgeGroup","LiquidGlass","Appearance","Analytics","Privacy","ScreenTime","Siri","Intelligence","TouchID","UpdateCompleted"]}}, f, fmt=plistlib.FMT_BINARY)
+PYEOF
+echo "Marked macOS Setup Assistant & MiniBuddy skipped for {uname}"
+""")
+            if "mac_disable_siri" in opts:
+                lines.extend([
+                    f'sudo -H -u "{uname}" defaults write com.apple.assistant.support "Assistant Enabled" -bool false',
+                    f'sudo -H -u "{uname}" defaults write com.apple.Siri StatusMenuVisible -bool false',
+                    f'sudo -H -u "{uname}" defaults write com.apple.Siri UserHasDeclinedEnable -bool true',
+                    f'sudo -H -u "{uname}" defaults write com.apple.Siri VoiceTriggerUserEnabled -bool false',
+                    f'echo "Disabled Siri for {uname}"',
+                ])
+            if "mac_disable_analytics_ads" in opts:
+                lines.extend([
+                    f'sudo -H -u "{uname}" defaults write com.apple.AdLib allowApplePersonalizedAdvertising -bool false',
+                    f'sudo -H -u "{uname}" defaults write com.apple.AdLib allowIdentifierForAdvertising -bool false',
+                    f'sudo -H -u "{uname}" defaults write com.apple.CrashReporter DialogType -string "none"',
+                    f'sudo defaults write "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist" AutoSubmit -bool false 2>/dev/null || true',
+                    f'sudo defaults write "/Library/Application Support/CrashReporter/DiagnosticMessagesHistory.plist" ThirdPartyDataSubmit -bool false 2>/dev/null || true',
+                    f'echo "Disabled Apple Personalized Ads & Diagnostics for {uname}"',
+                ])
+            if "mac_disable_intelligence_spotlight" in opts:
+                lines.extend([
+                    f'sudo -H -u "{uname}" defaults write com.apple.CloudSubscriptionFeatures.optIn auto_opt_in -bool false',
+                    f'sudo -H -u "{uname}" defaults write com.apple.lookup.shared LookupSuggestionsDisabled -bool true',
+                    f'sudo -H -u "{uname}" defaults write com.apple.assistant.support "Search Queries Data Sharing Status" -int 2',
+                    f'echo "Disabled Apple Intelligence auto-opt-in & Spotlight suggestions for {uname}"',
+                ])
+            if "mac_disable_screentime" in opts:
+                lines.extend([
+                    f'sudo -H -u "{uname}" defaults write com.apple.SetupAssistant DidSeeScreenTime -bool true',
+                    f'sudo -H -u "{uname}" defaults write com.apple.ScreenTimeAgent HasShownWelcome -bool true',
+                    f'echo "Disabled Screen Time onboarding for {uname}"',
+                ])
+            lines.extend([
+                f'sudo chown -R "{uname}:staff" "{home}/Library/Preferences" 2>/dev/null || true',
+                f'sudo killall -u "{uname}" cfprefsd 2>/dev/null || true',
+            ])
+            return self._run_subprocess(["bash", "-c", "\n".join(lines)], sid)
 
         if stype == "mac_user_avatar":
             uname = spec["username"]
@@ -4144,13 +4420,73 @@ Write-Host "User picture registered for $uname ($sid) in $dir"
             env={"CROSSOS_AV_USER": uname, "CROSSOS_AV_SID": sid_str, "CROSSOS_AV_SRC": avatar_path},
         )
 
+    def _win_privacy_reg_commands(self, root_key: str, privacy_options: list[str]) -> list[str]:
+        """Generate per-user Windows registry commands for privacy & first-login skip options."""
+        opts = set(privacy_options or [])
+        cmds: list[str] = []
+        if "win_skip_oobe_privacy" in opts:
+            cdm = f"{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager"
+            cmds.extend([
+                f'reg add "{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\UserProfileEngagement" /v "ScoobeSystemSettingEnabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{cdm}" /v "SubscribedContent-310093Enabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{cdm}" /v "SubscribedContent-338389Enabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{cdm}" /v "SubscribedContent-338393Enabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{cdm}" /v "SubscribedContent-353694Enabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{cdm}" /v "SubscribedContent-353696Enabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{cdm}" /v "SilentInstalledAppsEnabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{cdm}" /v "SystemPaneSuggestionsEnabled" /t REG_DWORD /d 0 /f >nul',
+            ])
+        if "win_disable_ads_telemetry" in opts:
+            cmds.extend([
+                f'reg add "{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo" /v "Enabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\Privacy" /v "TailoredExperiencesWithDiagnosticDataEnabled" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{root_key}\\Software\\Microsoft\\Siuf\\Rules" /v "NumberOfSIUFInPeriod" /t REG_DWORD /d 0 /f >nul',
+            ])
+        if "win_disable_location" in opts:
+            cmds.append(f'reg add "{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location" /v "Value" /t REG_SZ /d "Deny" /f >nul')
+        if "win_disable_speech_inking" in opts:
+            cmds.extend([
+                f'reg add "{root_key}\\Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy" /v "HasAccepted" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{root_key}\\Software\\Microsoft\\InputPersonalization" /v "RestrictImplicitInkCollection" /t REG_DWORD /d 1 /f >nul',
+                f'reg add "{root_key}\\Software\\Microsoft\\InputPersonalization" /v "RestrictImplicitTextCollection" /t REG_DWORD /d 1 /f >nul',
+                f'reg add "{root_key}\\Software\\Microsoft\\InputPersonalization\\TrainedDataStore" /v "HarvestContacts" /t REG_DWORD /d 0 /f >nul',
+                f'reg add "{root_key}\\Software\\Microsoft\\Personalization\\Settings" /v "AcceptedPrivacyPolicy" /t REG_DWORD /d 0 /f >nul',
+            ])
+        if "win_disable_activity_tracking" in opts:
+            cmds.append(f'reg add "{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced" /v "Start_TrackProgs" /t REG_DWORD /d 0 /f >nul')
+        return cmds
+
     def _execute_win_user_tasks(self, spec: dict, sid: str) -> int:
         uname = spec["username"]
         tasks = spec.get("tasks") or []
+        privacy_options = [p for p in (spec.get("privacy_options") or []) if isinstance(p, str) and p.strip()]
         tweak_overrides = spec.get("tweak_overrides") or {}
         avatar_path = (spec.get("avatar_path") or "").strip()
         wallpaper_path = (spec.get("wallpaper_path") or "").strip()
         is_current = spec["is_current"]
+
+        # Apply machine-level Windows OOBE/Telemetry/Activity policies immediately when selected
+        if privacy_options:
+            mach_cmds: list[str] = []
+            if "win_skip_oobe_privacy" in privacy_options:
+                mach_cmds.extend([
+                    r'reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE" /v "DisablePrivacyExperience" /t REG_DWORD /d 1 /f >nul',
+                    r'reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /v "PrivacyConsentStatus" /t REG_DWORD /d 1 /f >nul',
+                    r'reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /v "SkipUserOOBE" /t REG_DWORD /d 1 /f >nul',
+                ])
+            if "win_disable_ads_telemetry" in privacy_options:
+                mach_cmds.extend([
+                    r'reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v "AllowTelemetry" /t REG_DWORD /d 0 /f >nul',
+                    r'reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /v "DoNotShowFeedbackNotifications" /t REG_DWORD /d 1 /f >nul',
+                ])
+            if "win_disable_activity_tracking" in privacy_options:
+                mach_cmds.extend([
+                    r'reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /v "EnableActivityFeed" /t REG_DWORD /d 0 /f >nul',
+                    r'reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /v "PublishUserActivities" /t REG_DWORD /d 0 /f >nul',
+                    r'reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /v "UploadUserActivities" /t REG_DWORD /d 0 /f >nul',
+                ])
+            if mach_cmds:
+                self._run_subprocess(["cmd", "/c", " & ".join(mach_cmds)], sid)
 
         if avatar_path and os.path.isfile(avatar_path):
             self._execute_win_user_avatar(uname, spec.get("sid") or "", avatar_path, sid)
@@ -4191,6 +4527,10 @@ Write-Host "User picture registered for $uname ($sid) in $dir"
         if tweak_overrides:
             bool_map = {k: (v == "enable") for k, v in tweak_overrides.items() if v in ("enable", "disable")}
             lines.extend(self._win_tweak_reg_commands("HKEY_CURRENT_USER", bool_map))
+
+        # Per-user Windows privacy & first-login skip options
+        if privacy_options:
+            lines.extend(self._win_privacy_reg_commands("HKEY_CURRENT_USER", privacy_options))
 
         # Per-user wallpaper
         if staged_wp:
@@ -4408,6 +4748,7 @@ class CrossOSState:
         self.snaps: dict = {}
         self.users: list[dict] = []
         self.user_tasks: list[dict] = []
+        self.user_privacy_options: list[dict] = []
         self.os_tweaks: list[dict] = []
         self.update_info: dict = {"checked": False, "available": False, "local_sha": get_local_commit_sha()[:7], "remote_sha": "", "remote_message": "", "error": ""}
         self._scan_lock = threading.Lock()
@@ -4429,6 +4770,7 @@ class CrossOSState:
             self.snaps = inspect_snaps()
             self.users = list_local_users()
             self.user_tasks = get_user_tasks_catalog(self.sys_info)
+            self.user_privacy_options = get_user_privacy_catalog()
             self.os_tweaks = get_os_tweaks_catalog(self.sys_info, scanner)
             return self.public_snapshot()
 
@@ -4439,6 +4781,7 @@ class CrossOSState:
             "snaps": self.snaps,
             "users": self.users,
             "user_tasks": self.user_tasks,
+            "user_privacy_options": self.user_privacy_options,
             "os_tweaks": self.os_tweaks,
             "job": self.runner.get_state(),
             "saved_logs": list_saved_logs(),
@@ -4776,6 +5119,15 @@ def make_handler(state: CrossOSState):
                 if ok:
                     state.users = list_local_users()
                 self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                return
+
+            if route == "/api/users/apply-privacy":
+                ok, msg = apply_user_privacy_immediately(
+                    body.get("username", ""),
+                    body.get("privacy_options") or [],
+                    state.users,
+                )
+                self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
                 return
 
             if route == "/api/upgrade-all":

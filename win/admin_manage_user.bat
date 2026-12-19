@@ -78,6 +78,16 @@ rem Disable Windows Consumer Features / silent bloat app re-installation system-
 reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent" /f /t REG_DWORD /v "DisableWindowsConsumerFeatures" /d 1 >nul
 reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CloudContent" /f /t REG_DWORD /v "DisableSoftLanding" /d 1 >nul
 
+rem Skip the Windows first-login "Choose privacy settings" OOBE wizard & minimize telemetry system-wide
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\OOBE" /f /t REG_DWORD /v "DisablePrivacyExperience" /d 1 >nul
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /f /t REG_DWORD /v "PrivacyConsentStatus" /d 1 >nul
+reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE" /f /t REG_DWORD /v "SkipUserOOBE" /d 1 >nul
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /f /t REG_DWORD /v "AllowTelemetry" /d 0 >nul
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\DataCollection" /f /t REG_DWORD /v "DoNotShowFeedbackNotifications" /d 1 >nul
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /f /t REG_DWORD /v "EnableActivityFeed" /d 0 >nul
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /f /t REG_DWORD /v "PublishUserActivities" /d 0 >nul
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\System" /f /t REG_DWORD /v "UploadUserActivities" /d 0 >nul
+
 rem Remove provisioned AppX bloatware packages system-wide (aligned with winuser_account_debloat.bat)
 powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$bloat = @('Clipchamp.Clipchamp','Microsoft.BingNews','Microsoft.BingSearch','Microsoft.BingWeather','Microsoft.Copilot','Microsoft.GamingApp','Microsoft.GetHelp','Microsoft.Getstarted','Microsoft.MicrosoftOfficeHub','Microsoft.MicrosoftSolitaireCollection','Microsoft.MicrosoftStickyNotes','Microsoft.OutlookForWindows','Microsoft.Paint','Microsoft.People','Microsoft.PowerAutomateDesktop','Microsoft.StartExperiencesApp','Microsoft.Todos','Microsoft.WindowsCamera','Microsoft.WindowsFeedbackHub','Microsoft.Xbox.TCUI','Microsoft.XboxApp','Microsoft.XboxGameOverlay','Microsoft.XboxGamingOverlay','Microsoft.XboxIdentityProvider','Microsoft.XboxSpeechToTextOverlay','Microsoft.YourPhone','Microsoft.ZuneMusic','Microsoft.ZuneVideo','MicrosoftCorporationII.QuickAssist','MicrosoftTeams','MSTeams','MicrosoftWindows.Client.WebExperience');" ^
@@ -101,13 +111,31 @@ if %errorlevel% equ 0 (
     rem Disable GameDVR / GameBar prompts (matches winuser_account_debloat.bat)
     reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\GameDVR" /f /t REG_DWORD /v "AppCaptureEnabled" /d 0 >nul
     reg add "HKU\CrossOSDefaultUser\System\GameConfigStore" /f /t REG_DWORD /v "GameDVR_Enabled" /d 0 >nul
-    rem Disable silent/preinstalled consumer apps
+    rem Disable silent/preinstalled consumer apps & first-login welcome/suggestions
     reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SilentInstalledAppsEnabled" /d 0 >nul
     reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "PreInstalledAppsEnabled" /d 0 >nul
     reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "OemPreInstalledAppsEnabled" /d 0 >nul
     reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "ContentDeliveryAllowed" /d 0 >nul
-    rem Show file extensions by default
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SubscribedContent-310093Enabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SubscribedContent-338389Enabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SubscribedContent-338393Enabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SubscribedContent-353694Enabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SubscribedContent-353696Enabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /f /t REG_DWORD /v "SystemPaneSuggestionsEnabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement" /f /t REG_DWORD /v "ScoobeSystemSettingEnabled" /d 0 >nul
+    rem Privacy-first defaults (Advertising ID, Tailored Experiences, Location, Speech, Inking/Typing, App Tracking, Feedback all OFF)
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\AdvertisingInfo" /f /t REG_DWORD /v "Enabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\Privacy" /f /t REG_DWORD /v "TailoredExperiencesWithDiagnosticDataEnabled" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location" /f /t REG_SZ /v "Value" /d "Deny" >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" /f /t REG_DWORD /v "HasAccepted" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\InputPersonalization" /f /t REG_DWORD /v "RestrictImplicitInkCollection" /d 1 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\InputPersonalization" /f /t REG_DWORD /v "RestrictImplicitTextCollection" /d 1 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\InputPersonalization\TrainedDataStore" /f /t REG_DWORD /v "HarvestContacts" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Personalization\Settings" /f /t REG_DWORD /v "AcceptedPrivacyPolicy" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Siuf\Rules" /f /t REG_DWORD /v "NumberOfSIUFInPeriod" /d 0 >nul
+    rem Show file extensions and disable app launch tracking by default
     reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /f /t REG_DWORD /v "HideFileExt" /d 0 >nul
+    reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" /f /t REG_DWORD /v "Start_TrackProgs" /d 0 >nul
     rem Schedule one-time per-user debloat script on first login to remove any remaining user-scope bloat
     if exist "%DEBLOAT_DST%" (
         reg add "HKU\CrossOSDefaultUser\Software\Microsoft\Windows\CurrentVersion\RunOnce" /f /t REG_SZ /v "CrossOSAccountDebloat" /d "cmd /c \"%DEBLOAT_DST%\"" >nul

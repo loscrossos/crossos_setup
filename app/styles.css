@@ -1207,6 +1207,21 @@ html, body {
   margin-top: 10px;
 }
 
+.privacy-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.privacy-toolbar-btns {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
 .git-id-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;

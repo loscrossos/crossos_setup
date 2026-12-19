@@ -176,6 +176,7 @@
 
   const syncUserConfigDefaults = (users, tasksCatalog) => {
     const recTaskIds = tasksCatalog.filter((t) => t.recommended).map((t) => t.id);
+    const defaultPrivIds = (appState.data?.user_privacy_options || []).filter((p) => p.default_disabled).map((p) => p.id);
     const validNames = new Set(users.map((u) => u.username));
 
     for (const key of Object.keys(appState.userConfigs)) {
@@ -184,10 +185,11 @@
 
     for (const u of users) {
       if (!appState.userConfigs[u.username]) {
-        // Pre-select recommended per-user tasks for non-admin standard users by default
+        // Pre-select recommended per-user tasks & privacy hardening for non-admin standard users by default
         appState.userConfigs[u.username] = {
           display_name: u.display_name || u.username,
           tasks: u.is_admin ? [] : [...recTaskIds],
+          privacy_options: u.is_admin ? [] : [...defaultPrivIds],
           avatar_path: "",
           wallpaper_path: "",
           git_name: "",
@@ -198,6 +200,9 @@
         appState.userConfigs[u.username].display_name = u.display_name || u.username;
         if (!appState.userConfigs[u.username].tweak_overrides) {
           appState.userConfigs[u.username].tweak_overrides = {};
+        }
+        if (!Array.isArray(appState.userConfigs[u.username].privacy_options)) {
+          appState.userConfigs[u.username].privacy_options = [];
         }
         if (appState.userConfigs[u.username].avatar_path == null) appState.userConfigs[u.username].avatar_path = "";
         if (appState.userConfigs[u.username].git_name == null) appState.userConfigs[u.username].git_name = "";
@@ -709,6 +714,7 @@
           appState.userConfigs[bp.username] = {
             display_name: bp.display_name || bp.username,
             tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
+            privacy_options: Array.isArray(bp.privacy_options) ? [...bp.privacy_options] : [],
             avatar_path: bp.avatar_path || "",
             wallpaper_path: bp.wallpaper_path || "",
             git_name: bp.git_name || "",
@@ -740,6 +746,7 @@
     renderImportedMissingUsers();
     const users = appState.data.users || [];
     const tasks = appState.data.user_tasks || [];
+    const privacyOpts = appState.data.user_privacy_options || [];
     const osTweaks = appState.data.os_tweaks || [];
     const osKey = appState.data.system?.os || "linux";
     const wpPlaceholder = osKey === "windows" ? "C:\\shared\\wallpaper.jpg" : (osKey === "macos" ? "/Users/Shared/wallpaper.jpg" : "/shared/wallpaper.jpg");
@@ -760,11 +767,12 @@
 
     container.innerHTML = users
       .map((u) => {
-        const cfg = appState.userConfigs[u.username] || { display_name: u.display_name || u.username, tasks: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+        const cfg = appState.userConfigs[u.username] || { display_name: u.display_name || u.username, tasks: [], privacy_options: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
         const isExpanded = appState.expandedUsers.has(u.username);
         const drawer = appState.openUserDrawer[u.username] || null;
         const shownName = u.display_name || u.username;
         const sshInfo = appState.sshKeyCache[u.username] || null;
+        const privCount = (cfg.privacy_options || []).length;
         const customOvCount = Object.values(cfg.tweak_overrides || {}).filter((v) => v === "enable" || v === "disable").length;
         const gitConfigured = Boolean((cfg.git_name || "").trim() || (cfg.git_email || "").trim());
         const avPath = (cfg.avatar_path || "").trim();
@@ -784,10 +792,25 @@
 
         const summaryBits = [];
         if ((cfg.tasks || []).length) summaryBits.push(`${cfg.tasks.length} script${cfg.tasks.length === 1 ? "" : "s"}`);
+        if (privCount) summaryBits.push(`${privCount} privacy`);
         if (avPath) summaryBits.push("Picture");
         if (wpPath) summaryBits.push("Wallpaper");
         if (gitConfigured) summaryBits.push("Git");
         if (customOvCount) summaryBits.push(`${customOvCount} override${customOvCount === 1 ? "" : "s"}`);
+
+        const privacyHtml = privacyOpts
+          .map((p) => {
+            const checked = (cfg.privacy_options || []).includes(p.id);
+            return `
+              <label class="user-task-row">
+                <input type="checkbox" data-priv-user="${esc(u.username)}" data-priv-id="${esc(p.id)}" ${checked ? "checked" : ""} />
+                <div>
+                  <div style="font-weight:600;">${esc(p.name)}</div>
+                  <div class="muted" style="font-size:12px;">${esc(p.description)}</div>
+                </div>
+              </label>`;
+          })
+          .join("");
 
         const tasksHtml = tasks
           .map((t) => {
@@ -890,6 +913,26 @@
                 <div class="user-sub-title">User Setup Scripts</div>
                 <div class="user-tasks-list" style="margin-top:0;">${tasksHtml}</div>
               </div>
+
+              ${
+                privacyHtml
+                  ? `<details class="user-details">
+                       <summary>
+                         <span>Privacy &amp; First-Login Onboarding ${privCount > 0 ? `<span class="pill pill-green" style="margin-left:6px;">${privCount}/${privacyOpts.length} hardened</span>` : '<span class="pill pill-muted" style="margin-left:6px;">OS default</span>'}</span>
+                       </summary>
+                       <div class="user-details-body">
+                         <div class="privacy-toolbar">
+                           <span class="muted" style="font-size:12px;">Skip first-login wizards &amp; disable tracking options:</span>
+                           <div class="privacy-toolbar-btns">
+                             <button type="button" class="btn btn-ghost btn-sm" data-priv-all="${esc(u.username)}">Disable All</button>
+                             <button type="button" class="btn btn-primary btn-sm" data-priv-apply="${esc(u.username)}" title="Apply checked privacy options immediately for this user">Apply Now</button>
+                           </div>
+                         </div>
+                         <div class="user-tasks-list" style="margin-top:0;">${privacyHtml}</div>
+                       </div>
+                     </details>`
+                  : ""
+              }
 
               <details class="user-details" ${gitConfigured || sshInfo ? "open" : ""}>
                 <summary>
@@ -1029,11 +1072,62 @@
       cb.addEventListener("change", () => {
         const uname = cb.dataset.user;
         const tid = cb.dataset.task;
-        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", tweak_overrides: {} };
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], privacy_options: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
         const arr = appState.userConfigs[uname].tasks;
         if (cb.checked && !arr.includes(tid)) arr.push(tid);
         if (!cb.checked) appState.userConfigs[uname].tasks = arr.filter((x) => x !== tid);
         updateCounters();
+      });
+    });
+
+    // Bind per-user privacy options (checkboxes, Disable All, Apply Now)
+    container.querySelectorAll('input[type="checkbox"][data-priv-user]').forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const uname = cb.dataset.privUser;
+        const pid = cb.dataset.privId;
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], privacy_options: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+        if (!Array.isArray(appState.userConfigs[uname].privacy_options)) appState.userConfigs[uname].privacy_options = [];
+        const arr = appState.userConfigs[uname].privacy_options;
+        if (cb.checked && !arr.includes(pid)) arr.push(pid);
+        if (!cb.checked) appState.userConfigs[uname].privacy_options = arr.filter((x) => x !== pid);
+        updateCounters();
+      });
+    });
+
+    container.querySelectorAll("[data-priv-all]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const uname = btn.dataset.privAll;
+        const allIds = (appState.data?.user_privacy_options || []).map((p) => p.id);
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], privacy_options: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+        appState.userConfigs[uname].privacy_options = [...allIds];
+        renderUsers();
+        updateCounters();
+        toast(`Selected all ${allIds.length} privacy-hardening options for "${uname}"`);
+      });
+    });
+
+    container.querySelectorAll("[data-priv-apply]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.dataset.privApply;
+        let opts = appState.userConfigs[uname]?.privacy_options || [];
+        if (!opts.length) {
+          // If none checked yet, select all and apply for convenience
+          opts = (appState.data?.user_privacy_options || []).map((p) => p.id);
+          if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], privacy_options: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+          appState.userConfigs[uname].privacy_options = [...opts];
+        }
+        btn.disabled = true;
+        btn.textContent = "Applying…";
+        try {
+          const res = await api("/api/users/apply-privacy", "POST", { username: uname, privacy_options: opts });
+          renderUsers();
+          updateCounters();
+          toast(res.message || `Privacy options applied for "${uname}"`);
+        } catch (err) {
+          toast(`Privacy update failed: ${err.message}`, "err");
+          btn.disabled = false;
+          btn.textContent = "Apply Now";
+        }
       });
     });
 
@@ -1447,11 +1541,12 @@
     }
     const userTaskUsers = Object.values(appState.userConfigs).filter((c) => {
       const hasTasks = (c.tasks || []).length > 0;
+      const hasPriv = (c.privacy_options || []).length > 0;
       const hasAv = Boolean((c.avatar_path || "").trim());
       const hasWp = Boolean((c.wallpaper_path || "").trim());
       const hasGit = Boolean((c.git_name || "").trim() || (c.git_email || "").trim());
       const hasOv = Object.values(c.tweak_overrides || {}).some((v) => v === "enable" || v === "disable");
-      return hasTasks || hasAv || hasWp || hasGit || hasOv;
+      return hasTasks || hasPriv || hasAv || hasWp || hasGit || hasOv;
     }).length;
 
     $("badgeApps").textContent = String(selCount);
@@ -1918,6 +2013,7 @@
           display_name: u.display_name || cfg.display_name || u.username,
           is_admin: Boolean(u.is_admin),
           tasks: cfg.tasks || [],
+          privacy_options: cfg.privacy_options || [],
           avatar_path: cfg.avatar_path || "",
           wallpaper_path: cfg.wallpaper_path || "",
           git_name: cfg.git_name || "",
@@ -1977,6 +2073,7 @@
               appState.userConfigs[bp.username] = {
                 display_name: bp.display_name || bp.username,
                 tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
+                privacy_options: Array.isArray(bp.privacy_options) ? [...bp.privacy_options] : [],
                 avatar_path: bp.avatar_path || "",
                 wallpaper_path: bp.wallpaper_path || "",
                 git_name: bp.git_name || "",
@@ -1993,6 +2090,7 @@
               appState.userConfigs[uname] = {
                 display_name: cfg.display_name || uname,
                 tasks: Array.isArray(cfg.tasks) ? [...cfg.tasks] : [],
+                privacy_options: Array.isArray(cfg.privacy_options) ? [...cfg.privacy_options] : [],
                 avatar_path: cfg.avatar_path || "",
                 wallpaper_path: cfg.wallpaper_path || "",
                 git_name: cfg.git_name || "",
