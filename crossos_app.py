@@ -37,7 +37,7 @@ import tarfile
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
@@ -379,7 +379,6 @@ APP_PIN_TARGETS: dict[str, dict] = {
     "mac_gimp": {"mac_app": "/Applications/GIMP.app"},
     "mac_krita": {"mac_app": "/Applications/krita.app"},
     "mac_libreoffice": {"mac_app": "/Applications/LibreOffice.app"},
-    "mac_mpv": {"mac_app": "/Applications/mpv.app"},
     "mac_obs": {"mac_app": "/Applications/OBS.app"},
     "mac_pinta": {"mac_app": "/Applications/Pinta.app"},
     "mac_signal": {"mac_app": "/Applications/Signal.app"},
@@ -1352,46 +1351,54 @@ def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
             return {"type": "brew_cask", "token": token, "app_path": app_path}
 
         # --- System Settings ---
+        rc_pm, out_pm, _ = run_quick(["pmset", "-g", "custom"])
+        ac_block = ""
+        if rc_pm == 0 and out_pm:
+            m_ac = re.search(r"AC Power:(.*?)(?:\n\S|\Z)", out_pm, re.S)
+            ac_block = m_ac.group(1) if m_ac else out_pm
+        pm_sleep_ok = bool(re.search(r"\bsleep\s+480\b", ac_block)) and bool(re.search(r"\bdisplaysleep\s+30\b", ac_block))
         add(
             "mac_sleep",
             "Extended Sleep Settings (8h AC / 30m Display)",
             "system_settings",
             "Sets pmset sleep to 8 hours on power adapter so long compilations/AI jobs run uninterrupted.",
-            installed=False,
+            installed=pm_sleep_ok,
             recommended=True,
             presets=["ai_dev", "desktop"],
             est_mb=0,
             command_preview="sudo pmset -c sleep 480 && sudo pmset -c displaysleep 30",
             exec_spec={"type": "bash", "command": "sudo pmset -c sleep 480 && sudo pmset -c displaysleep 30"},
-            status_detail="Configurable setting",
+            status_detail="Enabled (AC sleep 480m / display 30m)" if pm_sleep_ok else "Not configured",
         )
 
-        rc_sc, out_sc, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection"])
+        sc_ok, sc_detail = _detect_mac_pref_all_users("NSGlobalDomain", "com.apple.swipescrolldirection", {"0", "false"}, check_global=True)
         add(
             "mac_scroll",
             "Windows-Style Mouse Scroll Direction (All Users)",
             "system_settings",
             "Disables macOS 'Natural' scrolling globally for all existing and future users.",
-            installed=(rc_sc == 0 and out_sc.strip() == "0"),
+            installed=sc_ok,
             recommended=True,
             presets=["ai_dev", "desktop"],
             est_mb=0,
             command_preview=str(mac / "settings" / "admin_mouse_scroll_windows.sh"),
             exec_spec={"type": "script", "path": str(mac / "settings" / "admin_mouse_scroll_windows.sh")},
+            status_detail=sc_detail,
         )
 
-        rc_mb, out_mb, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar"])
+        mb_ok, mb_detail = _detect_mac_pref_all_users("NSGlobalDomain", "_HIHideMenuBar", {"1", "true"}, check_global=True)
         add(
             "mac_menubar",
             "Auto-Hide Top Menu Bar (All Users)",
             "system_settings",
             "Sets the macOS top menu bar to auto-hide (Desktop & Full Screen) globally for all users.",
-            installed=(rc_mb == 0 and out_mb.strip() == "1"),
+            installed=mb_ok,
             recommended=True,
             presets=["ai_dev", "desktop"],
             est_mb=0,
             command_preview=str(mac / "settings" / "admin_autohide_menubar.sh"),
             exec_spec={"type": "script", "path": str(mac / "settings" / "admin_autohide_menubar.sh")},
+            status_detail=mb_detail,
         )
 
         add(
@@ -1507,9 +1514,9 @@ def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
             ("mac_libreoffice", "LibreOffice", "Free open-source office suite.",
              scanner.has_brew_cask("libreoffice") or scanner.has_path("/Applications/LibreOffice.app"),
              600, "brew install --cask libreoffice", brew_cask_exec("libreoffice", "/Applications/LibreOffice.app")),
-            ("mac_mpv", "mpv Media Player", "CLI formula + macOS GUI app (stolendata-mpv).",
-             scanner.has_brew_cask("stolendata-mpv") or scanner.has_path("/Applications/mpv.app"),
-             120, "brew install --formula mpv && brew install --cask stolendata-mpv", {"type": "mac_mpv"}),
+            ("mac_mpv", "mpv Media Player", "Lightweight open-source media player via Homebrew formula (stolendata-mpv cask is disabled in Homebrew).",
+             scanner.has_cmd("mpv") or scanner.has_brew_formula("mpv") or scanner.has_path("/Applications/mpv.app"),
+             120, "brew install --formula mpv", brew_formula_exec(["mpv"])),
             ("mac_obs", "OBS Studio", "Screen recording & streaming studio.",
              scanner.has_brew_cask("obs") or scanner.has_path("/Applications/OBS.app"),
              250, "brew install --cask obs", brew_cask_exec("obs", "/Applications/OBS.app")),
@@ -1536,6 +1543,67 @@ def build_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
             add(cid, cname, "day_to_day", cdesc, cinst, True, ["ai_dev", "desktop"], cmb, cprev, cexec)
 
     return items
+
+
+def _detect_mac_pref_all_users(domain: str, key: str, expected_values: set[str], check_global: bool = False) -> tuple[bool, str]:
+    """Non-blocking macOS preference check across global defaults and local users (never prompts for password)."""
+    if OS_KEY != "macos":
+        return False, ""
+    expected_lower = {v.lower() for v in expected_values}
+    curr_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+    missing: list[str] = []
+    checked = 0
+
+    if check_global:
+        rc_g, out_g, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", key], timeout=4)
+        checked += 1
+        if rc_g != 0 or out_g.strip().lower() not in expected_lower:
+            missing.append("system default")
+
+    # Always check current user directly (no sudo needed)
+    if curr_user:
+        rc_c, out_c, _ = run_quick(["defaults", "read", domain, key], timeout=4)
+        checked += 1
+        if rc_c != 0 or out_c.strip().lower() not in expected_lower:
+            missing.append(curr_user)
+
+    # Check other local users non-interactively (only using cached askpass or passwordless sudo -n)
+    rc_u, out_u, _ = run_quick(["dscl", ".", "list", "/Users", "UniqueID"], timeout=5)
+    other_users: list[str] = []
+    if rc_u == 0 and out_u:
+        for line in out_u.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].isdigit():
+                uname, uid = parts[0], int(parts[1])
+                if uid >= 501 and uname != "nobody" and not uname.startswith("_") and uname != curr_user:
+                    other_users.append(uname)
+
+    can_sudo_silent = MAC_SUDO.is_cached() or (os.geteuid() == 0)
+    if not can_sudo_silent and other_users:
+        rc_sn, _, _ = run_quick(["/usr/bin/sudo", "-n", "true"], timeout=3)
+        can_sudo_silent = (rc_sn == 0)
+
+    if can_sudo_silent:
+        for uname in other_users:
+            checked += 1
+            plist_name = ".GlobalPreferences" if domain in ("NSGlobalDomain", "-g") else domain
+            plist_path = f"/Users/{uname}/Library/Preferences/{plist_name}"
+            cmd = (
+                ["defaults", "read", plist_path, key]
+                if os.geteuid() == 0
+                else (["sudo", "defaults", "read", plist_path, key] if MAC_SUDO.is_cached() else ["/usr/bin/sudo", "-n", "defaults", "read", plist_path, key])
+            )
+            rc_o, out_o, _ = run_quick(cmd, timeout=4)
+            if rc_o != 0 or out_o.strip().lower() not in expected_lower:
+                missing.append(uname)
+
+    if checked == 0:
+        return False, "Not enabled"
+    if not missing:
+        return True, "Enabled for all users" if other_users and can_sudo_silent else "Enabled"
+    if len(missing) == checked:
+        return False, "Not enabled"
+    return False, f"Missing for: {', '.join(missing)}"
 
 
 def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dict]:
@@ -1672,51 +1740,63 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "supports_user_override": True,
             })
     elif OS_KEY == "macos":
-        rc_sc, out_sc, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection"])
-        rc_mb, out_mb, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar"])
+        sc_ok, sc_detail = _detect_mac_pref_all_users("NSGlobalDomain", "com.apple.swipescrolldirection", {"0", "false"}, check_global=True)
+        mb_ok, mb_detail = _detect_mac_pref_all_users("NSGlobalDomain", "_HIHideMenuBar", {"1", "true"}, check_global=True)
+        fv_ok, fv_detail = _detect_mac_pref_all_users("com.apple.finder", "FXPreferredViewStyle", {"nlsv"}, check_global=False)
+        pb_ok, _ = _detect_mac_pref_all_users("com.apple.finder", "ShowPathbar", {"1", "true"}, check_global=False)
+        ext_ok, _ = _detect_mac_pref_all_users("NSGlobalDomain", "AppleShowAllExtensions", {"1", "true"}, check_global=False)
+        finder_ok = fv_ok and pb_ok and ext_ok
+        finder_detail = fv_detail if not fv_ok else ("Enabled" if finder_ok else "Partial (Path Bar or Extensions off)")
+        dm_ok, dm_detail = _detect_mac_pref_all_users("NSGlobalDomain", "AppleInterfaceStyle", {"dark"}, check_global=False)
+        kr_ok, kr_detail = _detect_mac_pref_all_users("NSGlobalDomain", "KeyRepeat", {"1", "2"}, check_global=False)
+        pah_ok, _ = _detect_mac_pref_all_users("NSGlobalDomain", "ApplePressAndHoldEnabled", {"0", "false"}, check_global=False)
+        kb_ok = kr_ok and pah_ok
+        kb_detail = kr_detail if not kr_ok else ("Enabled" if kb_ok else "Partial (Press-and-Hold still on)")
         rc_dk, out_dk, _ = run_quick(["defaults", "read", "com.apple.dock", "persistent-apps"])
-        rc_fv, out_fv, _ = run_quick(["defaults", "read", "com.apple.finder", "FXPreferredViewStyle"])
-        rc_dm, out_dm, _ = run_quick(["defaults", "read", "-g", "AppleInterfaceStyle"])
-        rc_kr, out_kr, _ = run_quick(["defaults", "read", "-g", "KeyRepeat"])
         tweaks.extend([
             {
                 "id": "mac_scroll_windows",
                 "name": "Windows-Style Mouse Scroll Direction",
-                "description": "Disables macOS 'Natural' scrolling globally (/Library/Preferences/.GlobalPreferences), overridable per user.",
+                "description": "Disables macOS 'Natural' scrolling globally and for every local user (overridable per user).",
                 "default_enabled": True,
-                "current_state": (rc_sc == 0 and out_sc.strip() == "0"),
+                "current_state": sc_ok,
+                "status_detail": sc_detail,
                 "supports_user_override": True,
             },
             {
                 "id": "mac_autohide_menubar",
                 "name": "Auto-Hide Top Menu Bar",
-                "description": "Automatically hides the top menu bar on desktop & full screen globally, overridable per user.",
+                "description": "Automatically hides the top menu bar on desktop & full screen globally and for every local user (overridable per user).",
                 "default_enabled": True,
-                "current_state": (rc_mb == 0 and out_mb.strip() == "1"),
+                "current_state": mb_ok,
+                "status_detail": mb_detail,
                 "supports_user_override": True,
             },
             {
                 "id": "mac_finder_tree_view",
-                "name": "Finder Tree View (List), Path Bar & File Extensions",
-                "description": "Sets Finder default to expandable List/Tree view (Nlsv), shows Path Bar, Status Bar, Sidebar, and all file extensions (overridable per user).",
+                "name": "Finder Expandable List View, Path Bar & File Extensions",
+                "description": "macOS Finder has no Explorer-style sidebar folder tree; sets default Expandable List View (▶ subfolder arrows), Folders-on-Top sorting, Path Bar, Status Bar, Sidebar & file extensions (overridable per user).",
                 "default_enabled": True,
-                "current_state": (rc_fv == 0 and out_fv.strip() == "Nlsv"),
+                "current_state": finder_ok,
+                "status_detail": finder_detail,
                 "supports_user_override": True,
             },
             {
                 "id": "os_dark_mode",
                 "name": "Dark Mode by Default",
-                "description": "Enables macOS Dark Appearance globally (AppleInterfaceStyle = Dark), overridable per user.",
+                "description": "Enables macOS Dark Appearance globally and for all local users (AppleInterfaceStyle = Dark), overridable per user.",
                 "default_enabled": True,
-                "current_state": (rc_dm == 0 and out_dm.strip().lower() == "dark"),
+                "current_state": dm_ok,
+                "status_detail": dm_detail,
                 "supports_user_override": True,
             },
             {
                 "id": "mac_fast_keyboard",
                 "name": "Fast Key Repeat & Disable Smart Quotes / Dashes",
-                "description": "Makes cursor/delete repeat snappy like Windows/Linux and disables auto-smart quotes/dashes for coding.",
+                "description": "Makes cursor/delete repeat snappy like Windows/Linux and disables press-and-hold & auto-smart quotes/dashes for coding.",
                 "default_enabled": True,
-                "current_state": (rc_kr == 0 and out_kr.strip() in ("1", "2")),
+                "current_state": kb_ok,
+                "status_detail": kb_detail,
                 "supports_user_override": True,
             },
             {
@@ -2952,9 +3032,7 @@ Write-Host 'System-wide Windows debloat completed.'
             return rc
 
         if stype == "mac_mpv":
-            rc1 = self._execute_step({"id": sid, "_exec": {"type": "brew_formula", "packages": ["mpv"]}})
-            rc2 = self._execute_step({"id": sid, "_exec": {"type": "brew_cask", "token": "stolendata-mpv", "app_path": "/Applications/mpv.app"}})
-            return 0 if (rc1 == 0 and rc2 == 0) else (rc2 or rc1)
+            return self._execute_step({"id": sid, "_exec": {"type": "brew_formula", "packages": ["mpv"]}})
 
         if stype == "mac_veracrypt":
             brew = get_brew_exe()
@@ -3187,22 +3265,53 @@ echo "Applied os_dark_mode=disable for {uname}"
                 return 1
             cmd = f"""
 set -e
+sudo createhomedir -c -u "{uname}" >/dev/null 2>&1 || true
 PDIR="{home}/Pictures"
-sudo mkdir -p "$PDIR"
+sudo mkdir -p "$PDIR" "{home}/Library/LaunchAgents"
 EXT="${{CROSSOS_WP##*.}}"
 DEST="$PDIR/crossos_wallpaper.$EXT"
 sudo cp -f "$CROSSOS_WP" "$DEST"
 sudo chown "{uname}:staff" "$DEST" 2>/dev/null || sudo chown "{uname}" "$DEST"
 sudo chmod 0644 "$DEST"
-sudo -H -u "{uname}" osascript -e "tell application \\"System Events\\" to tell every desktop to set picture to POSIX file \\"$DEST\\"" 2>/dev/null || true
-echo "Wallpaper saved and applied for {uname}: $DEST"
+if ! sudo -H -u "{uname}" osascript -e "tell application \\"System Events\\" to tell every desktop to set picture to POSIX file \\"$DEST\\"" 2>/dev/null; then
+    # User is not logged into an active GUI session yet; stage a one-shot LaunchAgent for next login
+    HELPER="{home}/Library/Application Support/crossos_apply_wallpaper.sh"
+    sudo mkdir -p "{home}/Library/Application Support"
+    sudo tee "$HELPER" >/dev/null << 'WPEOF'
+#!/bin/bash
+sleep 2
+osascript -e "tell application \\"System Events\\" to tell every desktop to set picture to POSIX file \\"$1\\"" 2>/dev/null || true
+rm -f "$HOME/Library/LaunchAgents/com.crossos.setwallpaper.plist" "$0"
+WPEOF
+    sudo chmod 0755 "$HELPER"
+    PLIST="{home}/Library/LaunchAgents/com.crossos.setwallpaper.plist"
+    sudo tee "$PLIST" >/dev/null << PLEOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.crossos.setwallpaper</string>
+  <key>ProgramArguments</key><array><string>/bin/bash</string><string>$HELPER</string><string>$DEST</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+PLEOF
+    sudo chown -R "{uname}:staff" "{home}/Library/Application Support" "{home}/Library/LaunchAgents" 2>/dev/null || true
+    echo "Wallpaper saved and staged via LaunchAgent for {uname}'s next login: $DEST"
+else
+    echo "Wallpaper saved and applied immediately for {uname}: $DEST"
+fi
 """
             return self._run_subprocess(["bash", "-c", cmd], sid, env={"CROSSOS_WP": wpath})
 
         if stype == "mac_user_overrides":
             uname = spec["username"]
+            home = spec.get("home") or f"/Users/{uname}"
             overrides = spec.get("overrides") or {}
             rc = 0
+            # Ensure user home & Preferences exist before applying per-user defaults
+            self._run_subprocess(
+                ["bash", "-c", f'sudo createhomedir -c -u "{uname}" >/dev/null 2>&1 || true; sudo mkdir -p "{home}/Library/Preferences"; sudo chown -R "{uname}:staff" "{home}/Library" 2>/dev/null || true'],
+                sid,
+            )
             for tid, mode in overrides.items():
                 enabled = (mode == "enable")
                 if tid == "mac_scroll_windows":
@@ -3217,6 +3326,7 @@ echo "Wallpaper saved and applied for {uname}: $DEST"
                     bval = "true" if enabled else "false"
                     view = "Nlsv" if enabled else "icnv"
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "FXPreferredViewStyle", "-string", view], sid) or rc
+                    rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "_FXSortFoldersFirst", "-bool", bval], sid) or rc
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowPathbar", "-bool", bval], sid) or rc
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowStatusBar", "-bool", bval], sid) or rc
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowSidebar", "-bool", bval], sid) or rc
@@ -3237,7 +3347,8 @@ echo "Wallpaper saved and applied for {uname}: $DEST"
                         rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "KeyRepeat", "-int", "6"], sid) or rc
                         rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "ApplePressAndHoldEnabled", "-bool", "true"], sid) or rc
                 elif tid == "pin_terminal_dock" and enabled:
-                    rc = self._execute_pin_apps_dock({"pinned_ids": [], "include_terminal": True, "users": [{"username": uname, "home": spec.get("home", "")}]}, sid) or rc
+                    rc = self._execute_pin_apps_dock({"pinned_ids": [], "include_terminal": True, "users": [{"username": uname, "home": home}]}, sid) or rc
+            self._run_subprocess(["bash", "-c", f'sudo killall -u "{uname}" cfprefsd 2>/dev/null || true'], sid)
             return rc
 
         if stype == "win_user_tasks":
@@ -3768,18 +3879,47 @@ echo "Applied Linux dark mode ({scheme}/{kde_scheme}) for all users."
 
         if OS_KEY == "macos":
             rc = 0
+            # Ensure every local user (including newly created accounts that haven't logged in yet)
+            # has an initialized home/Library/Preferences dir so defaults writes persist immediately.
+            prep_cmd = """
+for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
+    uhome=$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
+    [ -z "$uhome" ] && uhome="/Users/$user"
+    if ! sudo test -d "$uhome/Library/Preferences"; then
+        sudo createhomedir -c -u "$user" >/dev/null 2>&1 || true
+        sudo mkdir -p "$uhome/Library/Preferences"
+        sudo chown -R "$user:staff" "$uhome/Library" 2>/dev/null || true
+    fi
+done
+"""
+            self._run_subprocess(["bash", "-c", prep_cmd], sid)
+
             if "mac_scroll_windows" in tweaks:
                 if tweaks["mac_scroll_windows"]:
                     script = str(REPO_ROOT / "mac" / "settings" / "admin_mouse_scroll_windows.sh")
                     rc = self._run_subprocess(["bash", script], sid) or rc
                 else:
-                    rc = self._run_subprocess(["sudo", "defaults", "write", "/Library/Preferences/.GlobalPreferences", "com.apple.swipescrolldirection", "-bool", "true"], sid) or rc
+                    cmd = """
+sudo defaults write /Library/Preferences/.GlobalPreferences com.apple.swipescrolldirection -bool true
+for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
+    sudo -H -u "$user" defaults write NSGlobalDomain com.apple.swipescrolldirection -bool true
+    sudo killall -u "$user" cfprefsd 2>/dev/null || true
+done
+"""
+                    rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
             if "mac_autohide_menubar" in tweaks:
                 if tweaks["mac_autohide_menubar"]:
                     script = str(REPO_ROOT / "mac" / "settings" / "admin_autohide_menubar.sh")
                     rc = self._run_subprocess(["bash", script], sid) or rc
                 else:
-                    rc = self._run_subprocess(["sudo", "defaults", "write", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar", "-bool", "false"], sid) or rc
+                    cmd = """
+sudo defaults write /Library/Preferences/.GlobalPreferences _HIHideMenuBar -bool false
+for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
+    sudo -H -u "$user" defaults write NSGlobalDomain _HIHideMenuBar -bool false
+    sudo killall -u "$user" cfprefsd 2>/dev/null || true
+done
+"""
+                    rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
             if "mac_finder_tree_view" in tweaks:
                 enabled = bool(tweaks["mac_finder_tree_view"])
                 bval = "true" if enabled else "false"
@@ -3788,13 +3928,15 @@ echo "Applied Linux dark mode ({scheme}/{kde_scheme}) for all users."
 sudo defaults write /Library/Preferences/.GlobalPreferences AppleShowAllExtensions -bool {bval}
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {{print $1}}'); do
     sudo -H -u "$user" defaults write com.apple.finder FXPreferredViewStyle -string "{view}"
+    sudo -H -u "$user" defaults write com.apple.finder _FXSortFoldersFirst -bool {bval}
     sudo -H -u "$user" defaults write com.apple.finder ShowPathbar -bool {bval}
     sudo -H -u "$user" defaults write com.apple.finder ShowStatusBar -bool {bval}
     sudo -H -u "$user" defaults write com.apple.finder ShowSidebar -bool {bval}
     sudo -H -u "$user" defaults write NSGlobalDomain AppleShowAllExtensions -bool {bval}
+    sudo killall -u "$user" cfprefsd 2>/dev/null || true
 done
 killall Finder 2>/dev/null || true
-echo "Applied macOS Finder tree/list view, Path Bar, Status Bar & file extensions ({bval}) for all users."
+echo "Applied macOS Finder Expandable List view, Folders-on-Top, Path Bar, Status Bar & file extensions ({bval}) for all users."
 """
                 rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
             if "os_dark_mode" in tweaks:
@@ -3804,6 +3946,7 @@ echo "Applied macOS Finder tree/list view, Path Bar, Status Bar & file extension
 sudo defaults write /Library/Preferences/.GlobalPreferences AppleInterfaceStyle -string "Dark"
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
     sudo -H -u "$user" defaults write NSGlobalDomain AppleInterfaceStyle -string "Dark"
+    sudo killall -u "$user" cfprefsd 2>/dev/null || true
 done
 echo "Enabled macOS Dark Mode for all users."
 """
@@ -3812,6 +3955,7 @@ echo "Enabled macOS Dark Mode for all users."
 sudo defaults delete /Library/Preferences/.GlobalPreferences AppleInterfaceStyle 2>/dev/null || true
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
     sudo -H -u "$user" defaults delete NSGlobalDomain AppleInterfaceStyle 2>/dev/null || true
+    sudo killall -u "$user" cfprefsd 2>/dev/null || true
 done
 echo "Reset macOS appearance to Light Mode for all users."
 """
@@ -3829,6 +3973,7 @@ for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && 
     sudo -H -u "$user" defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool {pah}
     sudo -H -u "$user" defaults write NSGlobalDomain NSAutomaticQuoteSubstitutionEnabled -bool {sq}
     sudo -H -u "$user" defaults write NSGlobalDomain NSAutomaticDashSubstitutionEnabled -bool {sq}
+    sudo killall -u "$user" cfprefsd 2>/dev/null || true
 done
 echo "Applied macOS keyboard repeat & smart quotes/dashes tweak (enabled={enabled})."
 """

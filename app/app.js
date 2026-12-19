@@ -297,6 +297,7 @@
     if (!finished || appState.completionDismissed) {
       banner.classList.add("hidden");
       bottomBar?.classList.remove("done-ok", "done-warn");
+      $("btnBottomConfirmBanner")?.classList.add("hidden");
       if (appState.completionTimerId) {
         clearInterval(appState.completionTimerId);
         appState.completionTimerId = null;
@@ -336,7 +337,8 @@
     $("completionMeta").textContent = `Finished ${agoStr} ago · Total time: ${tookStr}${logNote}`;
     $("btnBannerRetry").classList.toggle("hidden", failN + cancN === 0);
 
-    // Highlight bottom bar with live completion status too
+    // Highlight bottom bar with live completion status + confirm button
+    $("btnBottomConfirmBanner")?.classList.remove("hidden");
     $("bottomSummary").textContent =
       failN === 0 && cancN === 0
         ? `✅ Setup complete (${okN}/${steps.length} ok) · Took ${tookStr} · Finished ${agoStr} ago`
@@ -583,13 +585,21 @@
     const cardsHtml = tweaks
       .map((tw) => {
         const val = Boolean(appState.systemTweaks[tw.id]);
+        const detail = tw.status_detail || "";
+        const isPartial = !tw.current_state && detail && /missing|partial/i.test(detail);
+        const stateCls = tw.current_state ? "pill-green" : isPartial ? "pill-amber" : "pill-muted";
+        const stateTxt = tw.current_state
+          ? `Currently: ${detail || "On"}`
+          : isPartial
+          ? `Currently: ${detail}`
+          : "Currently: Off";
         return `
           <div class="tweak-item">
             <div class="tweak-info">
               <div class="tweak-name">${esc(tw.name)}</div>
               <div class="tweak-desc">${esc(tw.description)}</div>
               <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
-                <span class="pill ${tw.current_state ? "pill-green" : "pill-muted"}">Currently: ${tw.current_state ? "On" : "Off"}</span>
+                <span class="pill ${stateCls}">${esc(stateTxt)}</span>
                 ${tw.default_enabled ? `<span class="pill pill-accent">Recommended</span>` : ""}
               </div>
             </div>
@@ -1688,11 +1698,13 @@
     });
     $("btnBannerRescan").addEventListener("click", () => doRescan(true));
     $("btnBannerRetry").addEventListener("click", () => $("btnRetryFailed").click());
-    $("btnBannerDismiss").addEventListener("click", () => {
+    const dismissCompletion = () => {
       appState.completionDismissed = true;
       renderCompletionBanner();
       updateCounters();
-    });
+    };
+    $("btnBannerDismiss").addEventListener("click", dismissCompletion);
+    $("btnBottomConfirmBanner").addEventListener("click", dismissCompletion);
 
     $("btnStartRun").addEventListener("click", async () => {
       appState.job = { running: false, steps: [] };

@@ -49,9 +49,8 @@ install_cask krita "/Applications/krita.app"
 # LIBREOFFICE
 install_cask libreoffice "/Applications/LibreOffice.app"
 
-# MPV (CLI formula + macOS GUI app bundle)
+# MPV (Homebrew formula; the stolendata-mpv cask was disabled by Homebrew due to Gatekeeper code-signing rules)
 brew install --formula mpv
-install_cask stolendata-mpv "/Applications/mpv.app"
 
 # OBS STUDIO
 install_cask obs "/Applications/OBS.app"

@@ -70,7 +70,47 @@ if [ "$ACTION" = "create" ]; then
     # Omitting -admin creates a standard non-admin account with home directory /Users/$USERNAME
     sudo sysadminctl -addUser "$USERNAME" -fullName "$USERNAME" -password "$PASSWORD" -home "/Users/$USERNAME"
 
-    echo "User '$USERNAME' created successfully (standard non-admin account)."
+    # Populate full home folder skeleton immediately so per-user preferences can be applied before first login
+    sudo createhomedir -c -u "$USERNAME" >/dev/null 2>&1 || true
+    sudo mkdir -p "/Users/$USERNAME/Library/Preferences"
+
+    # Pre-mark macOS Setup Assistant (Dark Mode, Touch ID, Siri, Apple ID, Privacy, Screen Time, Apple Intelligence)
+    # as completed so the user lands directly on the Desktop without overwriting CrossOS preferences
+    OS_VER="$(sw_vers -productVersion 2>/dev/null || echo "15.0")"
+    OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "24A000")"
+    SA_PLIST="/Users/$USERNAME/Library/Preferences/com.apple.SetupAssistant.plist"
+    for KEY in \
+        DidSeeCloudSetup \
+        DidSeeSiriSetup \
+        DidSeePrivacy \
+        DidSeeAppearanceSetup \
+        DidSeeTouchIDSetup \
+        DidSeeScreenTime \
+        DidSeeApplePaySetup \
+        DidSeeActivationLock \
+        DidSeeTrueTonePrivacy \
+        DidSeeiCloudLoginForStorageServices \
+        DidSeeSyncSetup \
+        DidSeeSyncSetup2 \
+        DidSeeAvatarSetup \
+        DidSeeAccessibility \
+        DidSeeIntelligence \
+        DidSeeUnlockWithWatch \
+        DidSeeTermsOfAddress \
+        DidSeeSetupComplete \
+        SkipFirstLoginOptimization \
+        RunNonInteractive; do
+        sudo defaults write "$SA_PLIST" "$KEY" -bool true
+    done
+    sudo defaults write "$SA_PLIST" GestureMovieSeen -string "none"
+    sudo defaults write "$SA_PLIST" LastSeenCloudProductVersion -string "$OS_VER"
+    sudo defaults write "$SA_PLIST" LastSeenBuddyBuildVersion -string "$OS_BUILD"
+    sudo defaults write "$SA_PLIST" LastPreloginTasksPerformedVersion -string "$OS_VER"
+    sudo defaults write "$SA_PLIST" LastPreloginTasksPerformedBuild -string "$OS_BUILD"
+    sudo defaults write "/Users/$USERNAME/Library/Preferences/com.apple.touristd.plist" seed-https://help.apple.com/osx/mac/10.12/whats-new -date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 2>/dev/null || true
+    sudo chown -R "$USERNAME:staff" "/Users/$USERNAME/Library"
+
+    echo "User '$USERNAME' created successfully (standard non-admin account, first-login Setup Assistant skipped)."
 
 elif [ "$ACTION" = "delete" ]; then
     if ! id "$USERNAME" >/dev/null 2>&1; then

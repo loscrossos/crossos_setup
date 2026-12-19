@@ -9,10 +9,16 @@ sudo defaults write /Library/Preferences/.GlobalPreferences AppleMenuBarVisibleI
 # 2. Apply to all existing local user accounts (UID >= 500)
 for user in $(dscl . list /Users UniqueID | awk '$2 >= 500 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
     user_home=$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
-    if [ -n "$user_home" ] && sudo test -d "$user_home/Library/Preferences"; then
+    if [ -n "$user_home" ]; then
+        if ! sudo test -d "$user_home/Library/Preferences"; then
+            sudo createhomedir -c -u "$user" >/dev/null 2>&1 || true
+            sudo mkdir -p "$user_home/Library/Preferences"
+            sudo chown -R "$user:staff" "$user_home/Library" 2>/dev/null || true
+        fi
         echo "Enabling menu bar auto-hide for user: $user"
         sudo -H -u "$user" defaults write NSGlobalDomain _HIHideMenuBar -bool true
         sudo -H -u "$user" defaults write NSGlobalDomain AppleMenuBarVisibleInFullscreen -bool false
+        sudo killall -u "$user" cfprefsd 2>/dev/null || true
     fi
 done
 

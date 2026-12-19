@@ -1612,6 +1612,29 @@ html, body {
   color: #ffffff;
 }
 
+.bottom-bar.done-ok .btn-ghost,
+.bottom-bar.done-warn .btn-ghost {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.32);
+  color: #ffffff;
+}
+
+.btn-confirm-banner {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(255, 255, 255, 0.95);
+  color: #065f46;
+  font-weight: 700;
+}
+
+.bottom-bar.done-warn .btn-confirm-banner {
+  color: #9a3412;
+}
+
+.btn-confirm-banner:hover:not(:disabled) {
+  background: #ffffff;
+  transform: translateY(-1px);
+}
+
 .bottom-summary {
   font-size: 13.5px;
   font-weight: 600;
