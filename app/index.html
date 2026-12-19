@@ -27,6 +27,7 @@
 
       <div class="topbar-actions">
         <button class="btn btn-ghost btn-sm" id="btnSelfUpdate" title="Check for CrossOS Setup updates">⬆ Check Update</button>
+        <button class="btn btn-ghost btn-sm" id="btnUpgradeApps" title="Upgrade all currently installed apps (winget / brew / apt)">⚡ Upgrade Apps</button>
         <button class="btn btn-ghost btn-sm hidden" id="btnDesktopIcon" title="Add CrossOS Setup launcher icon to Admin Desktop">🖥 Desktop Icon</button>
         <button class="btn btn-ghost btn-sm" id="btnOpenLogs" title="Jump to saved run logs">Logs <span class="step-badge" id="badgeSavedLogs">0</span></button>
         <button class="btn btn-ghost btn-sm" id="btnImportJson" title="Import setup profile JSON">Import JSON</button>
@@ -300,6 +301,22 @@
         <button class="btn btn-primary" id="btnNextStep">Next: Users →</button>
       </div>
     </footer>
+  </div>
+
+  <!-- Visual Wallpaper File Picker Modal -->
+  <div class="modal-backdrop hidden" id="wpModal" role="dialog" aria-modal="true" aria-label="Select Wallpaper Image">
+    <div class="modal-dialog card">
+      <div class="modal-header">
+        <div>
+          <h2 style="margin:0;">Select Wallpaper Image</h2>
+          <div class="muted" id="wpModalPath" style="font-family:var(--mono); font-size:12px;"></div>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="btnWpModalClose">✕</button>
+      </div>
+      <div class="wp-roots" id="wpModalRoots"></div>
+      <div class="wp-dirs" id="wpModalDirs"></div>
+      <div class="wp-images-grid" id="wpModalImages"></div>
+    </div>
   </div>
 
   <!-- Toast Container -->

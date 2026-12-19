@@ -37,7 +37,7 @@ import tarfile
 from datetime import datetime
 from pathlib import Path
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
@@ -1588,6 +1588,30 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "supports_user_override": True,
             },
             {
+                "id": "os_dark_mode",
+                "name": "Dark Mode by Default",
+                "description": "Enables Windows Dark Mode for apps and system UI (AppsUseLightTheme = 0, SystemUsesLightTheme = 0).",
+                "default_enabled": True,
+                "current_state": scanner.check_windows_reg_dword(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0),
+                "supports_user_override": True,
+            },
+            {
+                "id": "win_classic_context_menu",
+                "name": "Windows 11 Classic Full Right-Click Menu & No Start Ads",
+                "description": "Restores the full classic Explorer context menu and disables Start Menu tips/recommendations.",
+                "default_enabled": True,
+                "current_state": run_quick(["reg", "query", r"HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"], timeout=4)[0] == 0,
+                "supports_user_override": True,
+            },
+            {
+                "id": "default_browser_firefox",
+                "name": "Set Firefox as Default Browser",
+                "description": "Registers Firefox as default browser when installed (reduces Edge prompts).",
+                "default_enabled": False,
+                "current_state": False,
+                "supports_user_override": False,
+            },
+            {
                 "id": "pin_terminal_dock",
                 "name": "Pin Terminal / CMD to Taskbar",
                 "description": "Adds Windows Terminal & Command Prompt to the Taskbar layout for new/all users.",
@@ -1615,6 +1639,22 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
             "supports_user_override": True,
         })
         tweaks.append({
+            "id": "os_dark_mode",
+            "name": "Dark Mode by Default",
+            "description": "Enables Breeze Dark (KDE) / prefer-dark (GNOME) globally, overridable per user.",
+            "default_enabled": True,
+            "current_state": Path("/etc/dconf/db/local.d/02-dark-mode").exists(),
+            "supports_user_override": True,
+        })
+        tweaks.append({
+            "id": "default_browser_firefox",
+            "name": "Set Firefox as Default Browser",
+            "description": "Sets Firefox as default web browser via xdg-settings & update-alternatives.",
+            "default_enabled": False,
+            "current_state": False,
+            "supports_user_override": False,
+        })
+        tweaks.append({
             "id": "pin_terminal_dock",
             "name": "Pin Terminal to Taskbar / Dock",
             "description": "Pins Konsole (KDE) or GNOME Terminal/Console to the panel/dock for all users.",
@@ -1636,6 +1676,8 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
         rc_mb, out_mb, _ = run_quick(["defaults", "read", "/Library/Preferences/.GlobalPreferences", "_HIHideMenuBar"])
         rc_dk, out_dk, _ = run_quick(["defaults", "read", "com.apple.dock", "persistent-apps"])
         rc_fv, out_fv, _ = run_quick(["defaults", "read", "com.apple.finder", "FXPreferredViewStyle"])
+        rc_dm, out_dm, _ = run_quick(["defaults", "read", "-g", "AppleInterfaceStyle"])
+        rc_kr, out_kr, _ = run_quick(["defaults", "read", "-g", "KeyRepeat"])
         tweaks.extend([
             {
                 "id": "mac_scroll_windows",
@@ -1660,6 +1702,30 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "default_enabled": True,
                 "current_state": (rc_fv == 0 and out_fv.strip() == "Nlsv"),
                 "supports_user_override": True,
+            },
+            {
+                "id": "os_dark_mode",
+                "name": "Dark Mode by Default",
+                "description": "Enables macOS Dark Appearance globally (AppleInterfaceStyle = Dark), overridable per user.",
+                "default_enabled": True,
+                "current_state": (rc_dm == 0 and out_dm.strip().lower() == "dark"),
+                "supports_user_override": True,
+            },
+            {
+                "id": "mac_fast_keyboard",
+                "name": "Fast Key Repeat & Disable Smart Quotes / Dashes",
+                "description": "Makes cursor/delete repeat snappy like Windows/Linux and disables auto-smart quotes/dashes for coding.",
+                "default_enabled": True,
+                "current_state": (rc_kr == 0 and out_kr.strip() in ("1", "2")),
+                "supports_user_override": True,
+            },
+            {
+                "id": "default_browser_firefox",
+                "name": "Set Firefox as Default Browser",
+                "description": "Requests Firefox as default browser when installed.",
+                "default_enabled": False,
+                "current_state": False,
+                "supports_user_override": False,
             },
             {
                 "id": "pin_terminal_dock",
@@ -1970,6 +2036,208 @@ def apply_wallpaper_immediately(username: str, wallpaper_path: str, users: list[
     return rc == 0, ("Wallpaper applied." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper."))
 
 
+def set_user_role(username: str, make_admin: bool, users: list[dict]) -> tuple[bool, str]:
+    """Promote or demote a local user between Admin and Standard User (protects current admin & system accounts)."""
+    username = username.strip()
+    uinfo = next((u for u in users if u["username"] == username), None)
+    if not uinfo:
+        return False, f"User '{username}' not found."
+    if uinfo.get("protected"):
+        return False, f"Refusing to change role of protected or currently active account '{username}'."
+    if OS_KEY == "windows":
+        env = os.environ.copy()
+        env["CROSSOS_U"] = username
+        action_cmd = "Add-LocalGroupMember" if make_admin else "Remove-LocalGroupMember"
+        ps = (
+            "$adm = (New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')).Translate([System.Security.Principal.NTAccount]).Value.Split('\\')[-1]; "
+            f"{action_cmd} -Group $adm -Member $env:CROSSOS_U -ErrorAction Stop"
+        )
+        rc, out, err = run_quick(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], timeout=15, env=env)
+        role_txt = "Admin" if make_admin else "Standard User"
+        return rc == 0, (f"Changed '{username}' to {role_txt}." if rc == 0 else (err or out or "Failed to change role."))
+    if OS_KEY == "linux":
+        grp = "sudo" if run_quick(["getent", "group", "sudo"])[0] == 0 else "wheel"
+        cmd = ["usermod", "-aG", grp, username] if make_admin else ["gpasswd", "-d", username, grp]
+        rc, out, err = run_quick(cmd, timeout=15)
+        role_txt = "Admin" if make_admin else "Standard User"
+        return rc == 0, (f"Changed '{username}' to {role_txt}." if rc == 0 else (err or out or "Failed to change role."))
+    # macOS
+    flag = "-a" if make_admin else "-d"
+    rc, out, err = run_quick(["sudo", "dseditgroup", "-o", "edit", flag, username, "-t", "user", "admin"], timeout=15)
+    role_txt = "Admin" if make_admin else "Standard User"
+    return rc == 0, (f"Changed '{username}' to {role_txt}." if rc == 0 else (err or out or "Failed to change role."))
+
+
+def _resolve_user_home(username: str, users: list[dict]) -> Path | None:
+    uinfo = next((u for u in users if u["username"] == username), None)
+    if not uinfo:
+        return None
+    home_str = uinfo.get("home") or ""
+    if not home_str:
+        if OS_KEY == "linux":
+            home_str = f"/home/{username}"
+        elif OS_KEY == "macos":
+            home_str = f"/Users/{username}"
+        else:
+            return None
+    p = Path(home_str)
+    return p if p.is_dir() else None
+
+
+def get_user_ssh_key(username: str, users: list[dict]) -> dict:
+    home = _resolve_user_home(username, users)
+    if not home:
+        return {"exists": False, "profile_missing": True, "public_key": "", "path": ""}
+    pub = home / ".ssh" / "id_ed25519.pub"
+    if pub.is_file():
+        try:
+            return {"exists": True, "profile_missing": False, "public_key": pub.read_text(encoding="utf-8", errors="replace").strip(), "path": str(pub)}
+        except OSError:
+            pass
+    # Fallback check for id_rsa.pub
+    rsa_pub = home / ".ssh" / "id_rsa.pub"
+    if rsa_pub.is_file():
+        try:
+            return {"exists": True, "profile_missing": False, "public_key": rsa_pub.read_text(encoding="utf-8", errors="replace").strip(), "path": str(rsa_pub)}
+        except OSError:
+            pass
+    return {"exists": False, "profile_missing": False, "public_key": "", "path": str(pub)}
+
+
+def generate_user_ssh_key(username: str, email: str, users: list[dict]) -> tuple[bool, dict]:
+    home = _resolve_user_home(username, users)
+    if not home:
+        return False, {"error": f"Home folder for '{username}' does not exist yet (user must log in once on Windows first)."}
+    ssh_dir = home / ".ssh"
+    key_file = ssh_dir / "id_ed25519"
+    pub_file = ssh_dir / "id_ed25519.pub"
+    if pub_file.is_file():
+        return True, get_user_ssh_key(username, users)
+    comment = (email or "").strip() or f"{username}@{platform.node() or 'crossos'}"
+    try:
+        if OS_KEY in ("linux", "macos"):
+            cmd = f"""
+set -e
+sudo -H -u "{username}" mkdir -p "{ssh_dir}"
+sudo -H -u "{username}" chmod 700 "{ssh_dir}"
+sudo -H -u "{username}" ssh-keygen -t ed25519 -N "" -C "$CROSSOS_SSH_COMMENT" -f "{key_file}"
+"""
+            env = os.environ.copy()
+            env["CROSSOS_SSH_COMMENT"] = comment
+            rc, out, err = run_quick(["bash", "-c", cmd], timeout=20, env=env)
+            if rc != 0:
+                return False, {"error": err or out or "ssh-keygen failed"}
+        else:
+            ssh_dir.mkdir(parents=True, exist_ok=True)
+            rc, out, err = run_quick(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(key_file)], timeout=20)
+            if rc != 0:
+                return False, {"error": err or out or "ssh-keygen failed"}
+            run_quick(["icacls", str(key_file), "/inheritance:r", "/grant:r", f"{username}:(F)"], timeout=10)
+        return True, get_user_ssh_key(username, users)
+    except Exception as exc:
+        return False, {"error": str(exc)}
+
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+
+
+def get_wallpaper_quick_roots() -> list[dict]:
+    roots: list[tuple[str, Path]] = []
+    if OS_KEY == "windows":
+        roots.append(("C:\\shared", Path(r"C:\shared")))
+        roots.append(("Pictures", Path(os.environ.get("USERPROFILE", "")) / "Pictures"))
+        roots.append(("Windows Wallpapers", Path(r"C:\Windows\Web\Wallpaper")))
+        roots.append(("Repo", REPO_ROOT))
+    elif OS_KEY == "macos":
+        roots.append(("Shared", Path("/Users/Shared")))
+        admin_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        if admin_u and admin_u != "root":
+            roots.append(("Pictures", Path(f"/Users/{admin_u}/Pictures")))
+        roots.append(("macOS Wallpapers", Path("/System/Library/Desktop Pictures")))
+        roots.append(("Repo", REPO_ROOT))
+    else:
+        roots.append(("/shared", Path("/shared")))
+        admin_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        if admin_u and admin_u != "root":
+            roots.append(("Pictures", Path(f"/home/{admin_u}/Pictures")))
+        roots.append(("System Wallpapers", Path("/usr/share/backgrounds")))
+        roots.append(("Repo", REPO_ROOT))
+    return [{"label": lbl, "path": str(p)} for lbl, p in roots if p.exists() and p.is_dir()]
+
+
+def browse_wallpaper_dir(dir_str: str) -> dict:
+    roots = get_wallpaper_quick_roots()
+    if not dir_str:
+        target = Path(roots[0]["path"]) if roots else REPO_ROOT
+    else:
+        target = Path(dir_str).expanduser()
+    if not target.exists() or not target.is_dir():
+        target = Path(roots[0]["path"]) if roots else REPO_ROOT
+    dirs = []
+    images = []
+    try:
+        for entry in sorted(target.iterdir(), key=lambda x: x.name.lower()):
+            if entry.name.startswith("."):
+                continue
+            try:
+                if entry.is_dir():
+                    dirs.append({"name": entry.name, "path": str(entry)})
+                elif entry.is_file() and entry.suffix.lower() in IMAGE_EXTS:
+                    images.append({"name": entry.name, "path": str(entry), "size_human": format_bytes(entry.stat().st_size)})
+            except OSError:
+                pass
+    except OSError:
+        pass
+    parent = str(target.parent) if target.parent != target else ""
+    return {"cwd": str(target), "parent": parent, "roots": roots, "dirs": dirs[:120], "images": images[:120]}
+
+
+def build_upgrade_all_plan() -> list[dict]:
+    """Build a 1-click plan to upgrade all currently installed apps on the current OS."""
+    if OS_KEY == "windows":
+        wg = get_winget_exe()
+        return [{
+            "id": "upgrade_all_win",
+            "title": "Upgrade All Installed Windows Packages (winget upgrade --all)",
+            "category": "maintenance",
+            "target": "System",
+            "mode": "Immediate",
+            "command_preview": f'"{wg}" upgrade --all --silent --accept-package-agreements --accept-source-agreements --disable-interactivity',
+            "_exec": {"type": "cmd", "command": f'"{wg}" upgrade --all --silent --accept-package-agreements --accept-source-agreements --disable-interactivity'},
+        }]
+    if OS_KEY == "linux":
+        return [{
+            "id": "upgrade_all_lin",
+            "title": "Upgrade All Installed APT Packages (Snap-Free)",
+            "category": "maintenance",
+            "target": "System",
+            "mode": "Immediate",
+            "command_preview": "apt-get update && apt-get upgrade -y && apt-get autoremove -y",
+            "_exec": {"type": "bash", "command": "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get upgrade -y && apt-get autoremove -y"},
+        }]
+    brew = get_brew_exe()
+    return [
+        {
+            "id": "upgrade_all_mac_update",
+            "title": "Update Homebrew Index",
+            "category": "maintenance",
+            "target": "System",
+            "mode": "Immediate",
+            "command_preview": f"{brew} update",
+            "_exec": {"type": "bash", "command": f'"{brew}" update'},
+        },
+        {
+            "id": "upgrade_all_mac_upgrade",
+            "title": "Upgrade All Homebrew Formulae & Casks",
+            "category": "maintenance",
+            "target": "System",
+            "mode": "Immediate",
+            "command_preview": f"{brew} upgrade",
+            "_exec": {"type": "bash", "command": f'"{brew}" upgrade'},
+        },
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Sleep Inhibition & Sudo Keepalive Helpers
 # ---------------------------------------------------------------------------
@@ -2134,7 +2402,22 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             },
         })
 
-    # 4. Per-User Scripts, Wallpaper & Per-User Tweak Overrides
+    # 3d. Set Firefox as Default Browser (runs AFTER Firefox installation if selected)
+    if apply_system_tweaks and system_tweaks.get("default_browser_firefox"):
+        steps.append({
+            "id": "set_default_browser_firefox",
+            "title": "Set Firefox as Default Web Browser",
+            "category": "system_settings",
+            "target": "System",
+            "mode": "Immediate",
+            "command_preview": "Register Firefox as default browser (OS-specific handler)",
+            "_exec": {
+                "type": "set_default_browser_firefox",
+                "users": [{"username": u["username"], "home": u.get("home", "")} for u in users],
+            },
+        })
+
+    # 4. Per-User Scripts, Git Identity, Wallpaper & Per-User Tweak Overrides
     user_map = {u["username"]: u for u in users}
     for uname, cfg in user_configs.items():
         if uname not in user_map:
@@ -2142,15 +2425,19 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
         uinfo = user_map[uname]
         tasks = list(cfg.get("tasks") or [])
         wallpaper_path = (cfg.get("wallpaper_path") or "").strip()
+        git_name = (cfg.get("git_name") or "").strip()
+        git_email = (cfg.get("git_email") or "").strip()
         raw_overrides = cfg.get("tweak_overrides") or {}
         active_overrides = {k: v for k, v in raw_overrides.items() if v in ("enable", "disable")}
 
-        if not tasks and not wallpaper_path and not active_overrides:
+        if not tasks and not wallpaper_path and not active_overrides and not git_name and not git_email:
             continue
 
         if OS_KEY == "windows":
             mode = "Immediate" if uinfo.get("is_current") else "First Login"
             parts = list(tasks)
+            if git_name or git_email:
+                parts.append("git identity")
             if wallpaper_path:
                 parts.append("wallpaper")
             if active_overrides:
@@ -2162,7 +2449,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                 "target": f"User: {uname}",
                 "mode": mode,
                 "command_preview": (
-                    f"Run tasks/overrides/wallpaper now for active user '{uname}'"
+                    f"Run tasks/git/overrides/wallpaper now for active user '{uname}'"
                     if mode == "Immediate"
                     else f"Stage C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}.bat + RunOnce hook for '{uname}'"
                 ),
@@ -2172,6 +2459,8 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "tasks": tasks,
                     "tweak_overrides": active_overrides,
                     "wallpaper_path": wallpaper_path,
+                    "git_name": git_name,
+                    "git_email": git_email,
                     "is_current": bool(uinfo.get("is_current")),
                     "profile_exists": bool(uinfo.get("profile_exists")),
                     "home": uinfo.get("home") or "",
@@ -2189,6 +2478,16 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
                     "_exec": {"type": "lin_user_task", "username": uname, "home": home, "task": tid},
+                })
+            if git_name or git_email:
+                steps.append({
+                    "id": f"user_lin_{uname}_git",
+                    "title": f"User '{uname}': Configure Git Identity ({git_name or git_email})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"sudo -H -u {uname} git config --global user.name / user.email",
+                    "_exec": {"type": "unix_user_git_identity", "username": uname, "git_name": git_name, "git_email": git_email},
                 })
             if wallpaper_path:
                 steps.append({
@@ -2222,6 +2521,16 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
                     "_exec": {"type": "mac_user_task", "username": uname, "home": home, "task": tid},
+                })
+            if git_name or git_email:
+                steps.append({
+                    "id": f"user_mac_{uname}_git",
+                    "title": f"User '{uname}': Configure Git Identity ({git_name or git_email})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"sudo -H -u {uname} git config --global user.name / user.email",
+                    "_exec": {"type": "unix_user_git_identity", "username": uname, "git_name": git_name, "git_email": git_email},
                 })
             if wallpaper_path:
                 steps.append({
@@ -2731,6 +3040,18 @@ echo "Snap completely removed and blocked."
         if stype == "apply_terminal_default_dir":
             return self._execute_terminal_default_dir(spec, sid)
 
+        if stype == "set_default_browser_firefox":
+            return self._execute_default_browser_firefox(spec, sid)
+
+        if stype == "unix_user_git_identity":
+            uname = spec["username"]
+            rc = 0
+            if spec.get("git_name"):
+                rc = self._run_subprocess(["sudo", "-H", "-u", uname, "git", "config", "--global", "user.name", spec["git_name"]], sid) or rc
+            if spec.get("git_email"):
+                rc = self._run_subprocess(["sudo", "-H", "-u", uname, "git", "config", "--global", "user.email", spec["git_email"]], sid) or rc
+            return rc
+
         if stype == "lin_user_task":
             uname = spec["username"]
             task = spec["task"]
@@ -2823,6 +3144,28 @@ fi
 echo "Applied lin_filemgr_tree_view={mode} for {uname}"
 """
                     rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+                elif tid == "os_dark_mode":
+                    if enabled:
+                        cmd = f"""
+if command -v gsettings >/dev/null 2>&1; then
+    sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.interface color-scheme 'prefer-dark' 2>/dev/null || true
+fi
+if command -v plasma-apply-colorscheme >/dev/null 2>&1; then
+    sudo -H -u "{uname}" plasma-apply-colorscheme BreezeDark 2>/dev/null || true
+fi
+echo "Applied os_dark_mode=enable for {uname}"
+"""
+                    else:
+                        cmd = f"""
+if command -v gsettings >/dev/null 2>&1; then
+    sudo -H -u "{uname}" dbus-launch gsettings set org.gnome.desktop.interface color-scheme 'default' 2>/dev/null || true
+fi
+if command -v plasma-apply-colorscheme >/dev/null 2>&1; then
+    sudo -H -u "{uname}" plasma-apply-colorscheme BreezeLight 2>/dev/null || true
+fi
+echo "Applied os_dark_mode=disable for {uname}"
+"""
+                    rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
                 elif tid == "pin_terminal_dock" and enabled:
                     rc = self._execute_pin_apps_dock({"pinned_ids": [], "include_terminal": True, "users": [{"username": uname, "home": home}]}, sid) or rc
             return rc
@@ -2878,6 +3221,21 @@ echo "Wallpaper saved and applied for {uname}: $DEST"
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowStatusBar", "-bool", bval], sid) or rc
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "com.apple.finder", "ShowSidebar", "-bool", bval], sid) or rc
                     rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleShowAllExtensions", "-bool", bval], sid) or rc
+                elif tid == "os_dark_mode":
+                    if enabled:
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "AppleInterfaceStyle", "-string", "Dark"], sid) or rc
+                    else:
+                        self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "delete", "NSGlobalDomain", "AppleInterfaceStyle"], sid)
+                elif tid == "mac_fast_keyboard":
+                    if enabled:
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "KeyRepeat", "-int", "2"], sid) or rc
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "InitialKeyRepeat", "-int", "15"], sid) or rc
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "ApplePressAndHoldEnabled", "-bool", "false"], sid) or rc
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "NSAutomaticQuoteSubstitutionEnabled", "-bool", "false"], sid) or rc
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "NSAutomaticDashSubstitutionEnabled", "-bool", "false"], sid) or rc
+                    else:
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "KeyRepeat", "-int", "6"], sid) or rc
+                        rc = self._run_subprocess(["sudo", "-H", "-u", uname, "defaults", "write", "NSGlobalDomain", "ApplePressAndHoldEnabled", "-bool", "true"], sid) or rc
                 elif tid == "pin_terminal_dock" and enabled:
                     rc = self._execute_pin_apps_dock({"pinned_ids": [], "include_terminal": True, "users": [{"username": uname, "home": spec.get("home", "")}]}, sid) or rc
             return rc
@@ -3207,7 +3565,52 @@ else:
         if "win_show_hidden_files" in tweaks:
             on = bool(tweaks["win_show_hidden_files"])
             cmds.append(f'reg add "{adv}" /v "Hidden" /t REG_DWORD /d {1 if on else 2} /f >nul')
+        if "os_dark_mode" in tweaks:
+            on = bool(tweaks["os_dark_mode"])
+            pers = f"{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+            val = 0 if on else 1
+            cmds.append(f'reg add "{pers}" /v "AppsUseLightTheme" /t REG_DWORD /d {val} /f >nul')
+            cmds.append(f'reg add "{pers}" /v "SystemUsesLightTheme" /t REG_DWORD /d {val} /f >nul')
+        if "win_classic_context_menu" in tweaks:
+            on = bool(tweaks["win_classic_context_menu"])
+            clsid = f"{root_key}\\Software\\Classes\\CLSID\\{{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}}"
+            cdm = f"{root_key}\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager"
+            if on:
+                cmds.append(f'reg add "{clsid}\\InprocServer32" /ve /t REG_SZ /d "" /f >nul')
+                cmds.append(f'reg add "{cdm}" /v "SubscribedContent-338389Enabled" /t REG_DWORD /d 0 /f >nul')
+                cmds.append(f'reg add "{adv}" /v "Start_IrisRecommendations" /t REG_DWORD /d 0 /f >nul')
+            else:
+                cmds.append(f'reg delete "{clsid}" /f >nul 2>&1')
         return cmds
+
+    def _execute_default_browser_firefox(self, spec: dict, sid: str) -> int:
+        if OS_KEY == "windows":
+            ff = r"C:\Program Files\Mozilla Firefox\firefox.exe"
+            if not os.path.exists(ff):
+                self.log("Firefox not found at C:\\Program Files\\Mozilla Firefox\\firefox.exe; skipping default browser setup.", sid)
+                return 0
+            return self._run_subprocess([ff, "-setDefaultBrowser"], sid)
+        if OS_KEY == "linux":
+            cmd = """
+if [ -x /usr/bin/firefox ]; then
+    update-alternatives --set x-www-browser /usr/bin/firefox 2>/dev/null || true
+    while IFS=: read -r uname _ uid _ _ _ _; do
+        if [ "$uid" -ge 1000 ] && [ "$uname" != "nobody" ]; then
+            sudo -H -u "$uname" xdg-settings set default-web-browser firefox.desktop 2>/dev/null || true
+        fi
+    done < /etc/passwd
+    echo "Set Firefox as default browser."
+else
+    echo "Firefox not found; skipping."
+fi
+"""
+            return self._run_subprocess(["bash", "-c", cmd], sid)
+        # macOS
+        if os.path.isdir("/Applications/Firefox.app"):
+            self.log("Requesting Firefox default browser registration (macOS may show a confirmation prompt on first launch).", sid)
+            return self._run_subprocess(["open", "-a", "Firefox", "--args", "--make-default-browser"], sid)
+        self.log("Firefox.app not found; skipping default browser setup.", sid)
+        return 0
 
     def _execute_system_tweaks(self, tweaks: dict, sid: str) -> int:
         if OS_KEY == "windows":
@@ -3235,6 +3638,23 @@ function Apply-TweaksToRoot([string]$root) {
     if ($null -ne $tweaks.win_show_hidden_files) {
         $on = [bool]$tweaks.win_show_hidden_files
         reg add $adv /v "Hidden" /t REG_DWORD /d $(if ($on) { 1 } else { 2 }) /f | Out-Null
+    }
+    if ($null -ne $tweaks.os_dark_mode) {
+        $v = if ([bool]$tweaks.os_dark_mode) { 0 } else { 1 }
+        $pers = "$root\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        reg add $pers /v "AppsUseLightTheme" /t REG_DWORD /d $v /f | Out-Null
+        reg add $pers /v "SystemUsesLightTheme" /t REG_DWORD /d $v /f | Out-Null
+    }
+    if ($null -ne $tweaks.win_classic_context_menu) {
+        $clsid = "$root\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}"
+        $cdm = "$root\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager"
+        if ([bool]$tweaks.win_classic_context_menu) {
+            reg add "$clsid\InprocServer32" /ve /t REG_SZ /d "" /f | Out-Null
+            reg add $cdm /v "SubscribedContent-338389Enabled" /t REG_DWORD /d 0 /f | Out-Null
+            reg add $adv /v "Start_IrisRecommendations" /t REG_DWORD /d 0 /f | Out-Null
+        } else {
+            reg delete $clsid /f 2>$null | Out-Null
+        }
     }
 }
 
@@ -3319,6 +3739,31 @@ fi
 echo "Applied Linux file manager tree view ({bval}) for all users."
 """
                 rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+            if "os_dark_mode" in tweaks:
+                enabled = bool(tweaks["os_dark_mode"])
+                scheme = "prefer-dark" if enabled else "default"
+                kde_scheme = "BreezeDark" if enabled else "BreezeLight"
+                cmd = f"""
+if command -v dconf >/dev/null 2>&1 || [ -d /usr/share/gnome-shell ]; then
+    install -d -m 0755 /etc/dconf/profile /etc/dconf/db/local.d
+    [ -f /etc/dconf/profile/user ] || printf "user-db:user\nsystem-db:local\n" > /etc/dconf/profile/user
+    printf "[org/gnome/desktop/interface]\ncolor-scheme='{scheme}'\n" > /etc/dconf/db/local.d/02-dark-mode
+    command -v dconf >/dev/null 2>&1 && dconf update || true
+fi
+KWC=$(command -v kwriteconfig6 || command -v kwriteconfig5 || true)
+if [ -n "$KWC" ]; then
+    install -d -m 0755 /etc/skel/.config
+    "$KWC" --file /etc/skel/.config/kdeglobals --group General --key ColorScheme "{kde_scheme}"
+fi
+while IFS=: read -r uname _ uid _ _ hdir _; do
+    if [ "$uid" -ge 1000 ] && [ "$uname" != "nobody" ] && [ -d "$hdir" ]; then
+        command -v gsettings >/dev/null 2>&1 && sudo -H -u "$uname" dbus-launch gsettings set org.gnome.desktop.interface color-scheme '{scheme}' 2>/dev/null || true
+        command -v plasma-apply-colorscheme >/dev/null 2>&1 && sudo -H -u "$uname" plasma-apply-colorscheme "{kde_scheme}" 2>/dev/null || true
+    fi
+done < /etc/passwd
+echo "Applied Linux dark mode ({scheme}/{kde_scheme}) for all users."
+"""
+                rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
             return rc
 
         if OS_KEY == "macos":
@@ -3350,6 +3795,42 @@ for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && 
 done
 killall Finder 2>/dev/null || true
 echo "Applied macOS Finder tree/list view, Path Bar, Status Bar & file extensions ({bval}) for all users."
+"""
+                rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+            if "os_dark_mode" in tweaks:
+                enabled = bool(tweaks["os_dark_mode"])
+                if enabled:
+                    cmd = """
+sudo defaults write /Library/Preferences/.GlobalPreferences AppleInterfaceStyle -string "Dark"
+for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
+    sudo -H -u "$user" defaults write NSGlobalDomain AppleInterfaceStyle -string "Dark"
+done
+echo "Enabled macOS Dark Mode for all users."
+"""
+                else:
+                    cmd = """
+sudo defaults delete /Library/Preferences/.GlobalPreferences AppleInterfaceStyle 2>/dev/null || true
+for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {print $1}'); do
+    sudo -H -u "$user" defaults delete NSGlobalDomain AppleInterfaceStyle 2>/dev/null || true
+done
+echo "Reset macOS appearance to Light Mode for all users."
+"""
+                rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
+            if "mac_fast_keyboard" in tweaks:
+                enabled = bool(tweaks["mac_fast_keyboard"])
+                kr = "2" if enabled else "6"
+                ikr = "15" if enabled else "25"
+                pah = "false" if enabled else "true"
+                sq = "false" if enabled else "true"
+                cmd = f"""
+for user in $(dscl . list /Users UniqueID | awk '$2 >= 501 && $1 != "nobody" && $1 !~ /^_/ {{print $1}}'); do
+    sudo -H -u "$user" defaults write NSGlobalDomain KeyRepeat -int {kr}
+    sudo -H -u "$user" defaults write NSGlobalDomain InitialKeyRepeat -int {ikr}
+    sudo -H -u "$user" defaults write NSGlobalDomain ApplePressAndHoldEnabled -bool {pah}
+    sudo -H -u "$user" defaults write NSGlobalDomain NSAutomaticQuoteSubstitutionEnabled -bool {sq}
+    sudo -H -u "$user" defaults write NSGlobalDomain NSAutomaticDashSubstitutionEnabled -bool {sq}
+done
+echo "Applied macOS keyboard repeat & smart quotes/dashes tweak (enabled={enabled})."
 """
                 rc = self._run_subprocess(["bash", "-c", cmd], sid) or rc
             return rc
@@ -3402,6 +3883,17 @@ echo "Applied macOS Finder tree/list view, Path Bar, Status Bar & file extension
             lines.append(f'reg add "HKEY_CURRENT_USER\\Control Panel\\Desktop" /v "Wallpaper" /t REG_SZ /d "{staged_wp}" /f >nul')
             lines.append(f'reg add "HKEY_CURRENT_USER\\Control Panel\\Desktop" /v "WallpaperStyle" /t REG_SZ /d "10" /f >nul')
             lines.append(f'powershell -NoProfile -Command "Add-Type -TypeDefinition \'using System.Runtime.InteropServices; public class Wp {{ [DllImport(\\"user32.dll\\", CharSet=CharSet.Auto)] public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni); }}\'; [Wp]::SystemParametersInfo(20, 0, \'{staged_wp}\', 3)" >nul 2>&1')
+
+        # Per-user Git identity
+        git_name = (spec.get("git_name") or "").strip().replace('"', "")
+        git_email = (spec.get("git_email") or "").strip().replace('"', "")
+        if git_name or git_email:
+            lines.append('set "GIT_EXE=git"')
+            lines.append('if exist "C:\\Program Files\\Git\\cmd\\git.exe" set "GIT_EXE=C:\\Program Files\\Git\\cmd\\git.exe"')
+            if git_name:
+                lines.append(f'"%GIT_EXE%" config --global user.name "{git_name}"')
+            if git_email:
+                lines.append(f'"%GIT_EXE%" config --global user.email "{git_email}"')
 
         if "win_user_debloat" in tasks:
             lines.append(r'if exist "C:\ProgramData\crossos_setup\winuser_account_debloat.bat" call "C:\ProgramData\crossos_setup\winuser_account_debloat.bat"')
@@ -3722,6 +4214,32 @@ def make_handler(state: CrossOSState):
                     self._send_json(state.update_info)
                     return
 
+                if route == "/api/users/ssh-key":
+                    uname = (qs.get("username") or [""])[0].strip()
+                    self._send_json(get_user_ssh_key(uname, state.users))
+                    return
+
+                if route == "/api/files/browse":
+                    d = (qs.get("dir") or [""])[0]
+                    self._send_json(browse_wallpaper_dir(d))
+                    return
+
+                if route == "/api/files/image":
+                    img_p = (qs.get("path") or [""])[0]
+                    p = Path(img_p) if img_p else None
+                    if not p or not p.is_file() or p.suffix.lower() not in IMAGE_EXTS or p.stat().st_size > 25 * 1024 * 1024:
+                        self.send_error(404)
+                        return
+                    ctype = {
+                        ".jpg": "image/jpeg",
+                        ".jpeg": "image/jpeg",
+                        ".png": "image/png",
+                        ".webp": "image/webp",
+                        ".bmp": "image/bmp",
+                    }.get(p.suffix.lower(), "application/octet-stream")
+                    self._send_file(p, ctype)
+                    return
+
                 if route == "/api/log":
                     if state.runner.current_log_file and Path(state.runner.current_log_file).is_file():
                         p = Path(state.runner.current_log_file)
@@ -3933,6 +4451,28 @@ def make_handler(state: CrossOSState):
                     state.users,
                 )
                 self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+                return
+
+            if route == "/api/upgrade-all":
+                steps = build_upgrade_all_plan()
+                ok, msg = state.runner.start_plan(
+                    steps,
+                    sys_info=state.sys_info,
+                    post_action=body.get("post_action"),
+                    power_only_on_success=body.get("power_only_on_success"),
+                )
+                self._send_json({"ok": ok, "message": msg, "job": state.runner.get_state()}, status=200 if ok else 409)
+                return
+
+            if route == "/api/users/set-role":
+                ok, msg = set_user_role(body.get("username", ""), bool(body.get("is_admin")), state.users)
+                state.users = list_local_users()
+                self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                return
+
+            if route == "/api/users/ssh-key/generate":
+                ok, res = generate_user_ssh_key(body.get("username", ""), body.get("email", ""), state.users)
+                self._send_json(res, status=200 if ok else 400)
                 return
 
             if route == "/api/users/delete":

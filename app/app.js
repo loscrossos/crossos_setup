@@ -28,9 +28,11 @@
     },
     applySystemTweaks: true,
     systemTweaks: {}, // tweak_id -> bool
-    userConfigs: {}, // username -> { display_name, tasks: [...], wallpaper_path: "", tweak_overrides: {} }
+    userConfigs: {}, // username -> { display_name, tasks: [...], wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} }
     importedMissingUsers: [], // blueprints from imported JSON for accounts not created on this PC yet
     openUserDrawer: {}, // username -> "rename" | "password" | null
+    sshKeyCache: {}, // username -> { exists, public_key, profile_missing }
+    wpPickerTargetUser: null,
     showCommands: false,
     planSteps: [],
     job: { running: false, steps: [] },
@@ -182,6 +184,8 @@
           display_name: u.display_name || u.username,
           tasks: u.is_admin ? [] : [...recTaskIds],
           wallpaper_path: "",
+          git_name: "",
+          git_email: "",
           tweak_overrides: {},
         };
       } else {
@@ -189,6 +193,8 @@
         if (!appState.userConfigs[u.username].tweak_overrides) {
           appState.userConfigs[u.username].tweak_overrides = {};
         }
+        if (appState.userConfigs[u.username].git_name == null) appState.userConfigs[u.username].git_name = "";
+        if (appState.userConfigs[u.username].git_email == null) appState.userConfigs[u.username].git_email = "";
       }
     }
 
@@ -683,6 +689,8 @@
             display_name: bp.display_name || bp.username,
             tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
             wallpaper_path: bp.wallpaper_path || "",
+            git_name: bp.git_name || "",
+            git_email: bp.git_email || "",
             tweak_overrides: { ...(bp.tweak_overrides || {}) },
           };
           syncUserConfigDefaults(res.users, appState.data.user_tasks || []);
@@ -722,9 +730,16 @@
 
     container.innerHTML = users
       .map((u) => {
-        const cfg = appState.userConfigs[u.username] || { display_name: u.display_name || u.username, tasks: [], wallpaper_path: "", tweak_overrides: {} };
+        const cfg = appState.userConfigs[u.username] || { display_name: u.display_name || u.username, tasks: [], wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
         const drawer = appState.openUserDrawer[u.username] || null;
         const shownName = u.display_name || u.username;
+        const sshInfo = appState.sshKeyCache[u.username] || null;
+        const customOvCount = Object.values(cfg.tweak_overrides || {}).filter((v) => v === "enable" || v === "disable").length;
+        const gitConfigured = Boolean((cfg.git_name || "").trim() || (cfg.git_email || "").trim());
+        const wpPath = (cfg.wallpaper_path || "").trim();
+        const wpThumbHtml = wpPath
+          ? `<img class="wp-thumb" src="/api/files/image?path=${encodeURIComponent(wpPath)}&token=${encodeURIComponent(TOKEN)}" alt="" onerror="this.style.display='none'" />`
+          : "";
 
         const tasksHtml = tasks
           .map((t) => {
@@ -773,6 +788,24 @@
                </div>`
             : "";
 
+        const sshBlockHtml = sshInfo
+          ? sshInfo.exists
+            ? `<div class="ssh-box">
+                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                   <span class="pill pill-green">✓ SSH Public Key Ready</span>
+                   <button type="button" class="btn btn-ghost btn-sm" data-copy-ssh="${esc(u.username)}">Copy Public Key</button>
+                 </div>
+                 <div class="ssh-pub-preview">${esc(sshInfo.public_key)}</div>
+               </div>`
+            : `<div class="ssh-box" style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                 <span class="muted" style="font-size:12px;">${sshInfo.profile_missing ? "Profile not initialized yet (log in once first)." : "No Ed25519 SSH key found for this user."}</span>
+                 <button type="button" class="btn btn-primary btn-sm" data-gen-ssh="${esc(u.username)}" ${sshInfo.profile_missing ? "disabled" : ""}>Generate Ed25519 Key</button>
+               </div>`
+          : `<div class="ssh-box" style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+               <span class="muted" style="font-size:12px;">Ed25519 SSH Key (for GitHub / GitLab)</span>
+               <button type="button" class="btn btn-ghost btn-sm" data-check-ssh="${esc(u.username)}">Check / Generate Key</button>
+             </div>`;
+
         return `
           <div class="user-card">
             <div class="user-card-top">
@@ -791,8 +824,9 @@
                 </div>
               </div>
               <div class="user-card-actions">
-                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="rename" data-drawer-user="${esc(u.username)}">Shown Name</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="rename" data-drawer-user="${esc(u.username)}">Name</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="password" data-drawer-user="${esc(u.username)}">Password</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-toggle-role="${esc(u.username)}" data-target-admin="${u.is_admin ? "0" : "1"}" ${u.protected ? "disabled title='Cannot change role of protected/active admin'" : ""}>${u.is_admin ? "Make Standard" : "Make Admin"}</button>
                 <button type="button" class="btn btn-danger btn-sm" data-delete-user="${esc(u.username)}" ${u.protected ? "disabled title='Protected or active admin account'" : ""}>Delete</button>
               </div>
             </div>
@@ -802,8 +836,10 @@
             <div class="user-sub-section">
               <div class="user-sub-title">Wallpaper</div>
               <div class="wallpaper-row">
+                ${wpThumbHtml}
                 <input type="text" class="wallpaper-input" data-wallpaper-user="${esc(u.username)}" placeholder="${esc(wpPlaceholder)}" value="${esc(cfg.wallpaper_path || "")}" />
-                <button type="button" class="btn btn-ghost btn-sm" data-apply-wp="${esc(u.username)}" title="Apply wallpaper immediately for this user">Apply Now</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-browse-wp="${esc(u.username)}">Browse…</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-apply-wp="${esc(u.username)}" title="Apply wallpaper immediately for this user">Apply</button>
               </div>
             </div>
 
@@ -812,12 +848,27 @@
               <div class="user-tasks-list" style="margin-top:0;">${tasksHtml}</div>
             </div>
 
+            <details class="user-details" ${gitConfigured || sshInfo ? "open" : ""}>
+              <summary>
+                <span>Git Identity &amp; SSH Key ${gitConfigured ? '<span class="pill pill-accent" style="margin-left:6px;">Configured</span>' : ""}</span>
+              </summary>
+              <div class="user-details-body">
+                <div class="git-id-grid">
+                  <input type="text" class="wallpaper-input" style="margin-top:0;" data-git-name="${esc(u.username)}" placeholder="git user.name (e.g. Alex)" value="${esc(cfg.git_name || "")}" />
+                  <input type="email" class="wallpaper-input" style="margin-top:0;" data-git-email="${esc(u.username)}" placeholder="git user.email" value="${esc(cfg.git_email || "")}" />
+                </div>
+                ${sshBlockHtml}
+              </div>
+            </details>
+
             ${
               overridesHtml
-                ? `<div class="user-sub-section">
-                     <div class="user-sub-title">OS Tweak Overrides (Default: Inherit System)</div>
-                     <div>${overridesHtml}</div>
-                   </div>`
+                ? `<details class="user-details" ${customOvCount > 0 ? "open" : ""}>
+                     <summary>
+                       <span>OS Tweak Overrides ${customOvCount > 0 ? `<span class="pill pill-accent" style="margin-left:6px;">${customOvCount} customized</span>` : '<span class="pill pill-muted" style="margin-left:6px;">Inheriting system</span>'}</span>
+                     </summary>
+                     <div class="user-details-body">${overridesHtml}</div>
+                   </details>`
                 : ""
             }
           </div>`;
@@ -948,6 +999,93 @@
         renderUsers();
         updateCounters();
       });
+    });
+
+    // Bind Admin <-> Standard Role Toggle
+    container.querySelectorAll("[data-toggle-role]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.dataset.toggleRole;
+        const makeAdmin = btn.dataset.targetAdmin === "1";
+        if (!confirm(`Change "${uname}" to ${makeAdmin ? "Administrator" : "Standard User"}?`)) return;
+        btn.disabled = true;
+        try {
+          const res = await api("/api/users/set-role", "POST", { username: uname, is_admin: makeAdmin });
+          appState.data.users = res.users;
+          renderUsers();
+          toast(res.message || `Updated role for "${uname}"`);
+        } catch (err) {
+          toast(`Role change failed: ${err.message}`, "err");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    // Bind Git Identity inputs
+    container.querySelectorAll("[data-git-name]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const uname = inp.dataset.gitName;
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+        appState.userConfigs[uname].git_name = inp.value;
+        updateCounters();
+      });
+    });
+    container.querySelectorAll("[data-git-email]").forEach((inp) => {
+      inp.addEventListener("input", () => {
+        const uname = inp.dataset.gitEmail;
+        if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+        appState.userConfigs[uname].git_email = inp.value;
+        updateCounters();
+      });
+    });
+
+    // Bind SSH Key Check / Generate / Copy
+    container.querySelectorAll("[data-check-ssh]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.dataset.checkSsh;
+        btn.disabled = true;
+        try {
+          appState.sshKeyCache[uname] = await api(`/api/users/ssh-key?username=${encodeURIComponent(uname)}`);
+          renderUsers();
+        } catch (err) {
+          toast(`SSH check failed: ${err.message}`, "err");
+          btn.disabled = false;
+        }
+      });
+    });
+    container.querySelectorAll("[data-gen-ssh]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.dataset.genSsh;
+        const email = (appState.userConfigs[uname]?.git_email || "").trim();
+        btn.disabled = true;
+        btn.textContent = "Generating…";
+        try {
+          appState.sshKeyCache[uname] = await api("/api/users/ssh-key/generate", "POST", { username: uname, email });
+          renderUsers();
+          toast(`Generated Ed25519 SSH key for "${uname}"`);
+        } catch (err) {
+          toast(`SSH generation failed: ${err.message}`, "err");
+          btn.disabled = false;
+          btn.textContent = "Generate Ed25519 Key";
+        }
+      });
+    });
+    container.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uname = btn.dataset.copySsh;
+        const pub = appState.sshKeyCache[uname]?.public_key || "";
+        if (!pub) return;
+        try {
+          await navigator.clipboard.writeText(pub);
+          toast(`Copied SSH public key for "${uname}" to clipboard`);
+        } catch {
+          toast("Clipboard copy blocked by browser — select text manually", "err");
+        }
+      });
+    });
+
+    // Bind Browse Wallpaper modal button
+    container.querySelectorAll("[data-browse-wp]").forEach((btn) => {
+      btn.addEventListener("click", () => openWallpaperPicker(btn.dataset.browseWp));
     });
 
     // Bind Delete User
@@ -1191,8 +1329,9 @@
     const userTaskUsers = Object.values(appState.userConfigs).filter((c) => {
       const hasTasks = (c.tasks || []).length > 0;
       const hasWp = Boolean((c.wallpaper_path || "").trim());
+      const hasGit = Boolean((c.git_name || "").trim() || (c.git_email || "").trim());
       const hasOv = Object.values(c.tweak_overrides || {}).some((v) => v === "enable" || v === "disable");
-      return hasTasks || hasWp || hasOv;
+      return hasTasks || hasWp || hasGit || hasOv;
     }).length;
 
     $("badgeApps").textContent = String(selCount);
@@ -1331,6 +1470,61 @@
     });
   };
 
+  // --- Visual Wallpaper File Picker Modal ---
+  const openWallpaperPicker = async (username, dir = "") => {
+    appState.wpPickerTargetUser = username;
+    $("wpModal").classList.remove("hidden");
+    await loadWallpaperDir(dir);
+  };
+
+  const loadWallpaperDir = async (dir = "") => {
+    try {
+      const data = await api(`/api/files/browse?dir=${encodeURIComponent(dir)}`);
+      $("wpModalPath").textContent = data.cwd || "";
+
+      const rootsHtml = (data.roots || [])
+        .map((r) => `<button type="button" class="chip" data-wp-nav="${esc(r.path)}">${esc(r.label)}</button>`)
+        .join("");
+      const upBtn = data.parent ? `<button type="button" class="chip" data-wp-nav="${esc(data.parent)}">↑ Up</button>` : "";
+      $("wpModalRoots").innerHTML = upBtn + rootsHtml;
+
+      $("wpModalDirs").innerHTML = (data.dirs || [])
+        .map((d) => `<button type="button" class="btn btn-ghost btn-sm" data-wp-nav="${esc(d.path)}">📁 ${esc(d.name)}</button>`)
+        .join("");
+
+      const imgs = data.images || [];
+      $("wpModalImages").innerHTML = imgs.length
+        ? imgs
+            .map(
+              (img) => `
+              <div class="wp-pick-tile" data-wp-pick="${esc(img.path)}" title="${esc(img.name)} (${esc(img.size_human)})">
+                <img src="/api/files/image?path=${encodeURIComponent(img.path)}&token=${encodeURIComponent(TOKEN)}" loading="lazy" alt="${esc(img.name)}" />
+                <div class="wp-pick-caption">${esc(img.name)}</div>
+              </div>`
+            )
+            .join("")
+        : `<div class="muted" style="grid-column:1/-1; padding:24px 4px;">No images (.jpg, .png, .webp, .bmp) in this folder. Pick a folder above.</div>`;
+
+      $("wpModal").querySelectorAll("[data-wp-nav]").forEach((b) => {
+        b.addEventListener("click", () => loadWallpaperDir(b.dataset.wpNav));
+      });
+      $("wpModal").querySelectorAll("[data-wp-pick]").forEach((tile) => {
+        tile.addEventListener("click", () => {
+          const uname = appState.wpPickerTargetUser;
+          if (uname) {
+            if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+            appState.userConfigs[uname].wallpaper_path = tile.dataset.wpPick;
+            renderUsers();
+            updateCounters();
+          }
+          $("wpModal").classList.add("hidden");
+        });
+      });
+    } catch (err) {
+      toast(`Failed to browse folder: ${err.message}`, "err");
+    }
+  };
+
   // --- Actions ---
   const doRescan = async (preserveSelections = true) => {
     $("rescanIcon").classList.add("spinning");
@@ -1363,6 +1557,31 @@
     $("btnTheme").addEventListener("click", toggleTheme);
     $("btnRescan").addEventListener("click", () => doRescan(true));
     $("btnPostRescan").addEventListener("click", () => doRescan(true));
+
+    $("btnWpModalClose").addEventListener("click", () => $("wpModal").classList.add("hidden"));
+    $("wpModal").addEventListener("click", (e) => {
+      if (e.target === $("wpModal")) $("wpModal").classList.add("hidden");
+    });
+
+    $("btnUpgradeApps").addEventListener("click", async () => {
+      if (appState.job.running) {
+        toast("A setup job is already running", "err");
+        return;
+      }
+      if (!confirm("Upgrade all currently installed apps on this machine now?")) return;
+      try {
+        const res = await api("/api/upgrade-all", "POST", {
+          post_action: appState.postAction,
+          power_only_on_success: appState.powerOnlyOnSuccess,
+        });
+        appState.job = res.job;
+        setStep(3);
+        renderPlanAndJob();
+        toast("Upgrading all installed apps…");
+      } catch (err) {
+        toast(`Upgrade failed: ${err.message}`, "err");
+      }
+    });
 
     $("btnDesktopIcon").addEventListener("click", async () => {
       const btn = $("btnDesktopIcon");
@@ -1562,6 +1781,8 @@
           is_admin: Boolean(u.is_admin),
           tasks: cfg.tasks || [],
           wallpaper_path: cfg.wallpaper_path || "",
+          git_name: cfg.git_name || "",
+          git_email: cfg.git_email || "",
           tweak_overrides: cfg.tweak_overrides || {},
         };
       });
@@ -1618,6 +1839,8 @@
                 display_name: bp.display_name || bp.username,
                 tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
                 wallpaper_path: bp.wallpaper_path || "",
+                git_name: bp.git_name || "",
+                git_email: bp.git_email || "",
                 tweak_overrides: { ...(bp.tweak_overrides || {}) },
               };
             } else {
@@ -1631,6 +1854,8 @@
                 display_name: cfg.display_name || uname,
                 tasks: Array.isArray(cfg.tasks) ? [...cfg.tasks] : [],
                 wallpaper_path: cfg.wallpaper_path || "",
+                git_name: cfg.git_name || "",
+                git_email: cfg.git_email || "",
                 tweak_overrides: { ...(cfg.tweak_overrides || {}) },
               };
             } else {
