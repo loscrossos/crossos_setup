@@ -108,6 +108,8 @@
       search: "",
     },
     terminalDefaultDir: "",
+    sharedWritableDir: "",
+    sharedWritableDirEnabled: false,
     snapCleanup: {
       enabled: false,
       install_deb_firefox_first: true,
@@ -271,6 +273,7 @@
         replace_defaults: Boolean(appState.dockConfig.replace_defaults),
       },
       terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
+      shared_writable_dir: appState.sharedWritableDirEnabled ? (appState.sharedWritableDir || "").trim() : "",
       snap_cleanup: { ...appState.snapCleanup },
       apply_system_tweaks: Boolean(appState.applySystemTweaks),
       system_tweaks: { ...appState.systemTweaks },
@@ -399,6 +402,13 @@
     appState.dockConfig.add_paths = new Set((Array.isArray(addByOs) ? addByOs : (Array.isArray(dc.add_paths) ? dc.add_paths : [])).map(String));
 
     appState.terminalDefaultDir = typeof prof.terminal_default_dir === "string" ? prof.terminal_default_dir : "";
+    const defShared = appState.data?.system?.default_shared_dir || (osKey === "macos" ? "/Users/Shared" : (osKey === "windows" ? "C:\\shared" : "/shared"));
+    const profSharedByOs = prof.shared_writable_dir_by_os && typeof prof.shared_writable_dir_by_os === "object" ? prof.shared_writable_dir_by_os[osKey] : "";
+    const savedShared = (typeof profSharedByOs === "string" && profSharedByOs.trim())
+      ? profSharedByOs.trim()
+      : (typeof prof.shared_writable_dir === "string" && prof.shared_writable_dir.trim() ? prof.shared_writable_dir.trim() : "");
+    appState.sharedWritableDir = savedShared || defShared;
+    appState.sharedWritableDirEnabled = Boolean(savedShared);
     if (prof.snap_cleanup && typeof prof.snap_cleanup === "object") {
       Object.assign(appState.snapCleanup, prof.snap_cleanup);
     }
@@ -705,6 +715,14 @@
       createBtn.disabled = needsUnlock;
       createBtn.textContent = needsUnlock ? "🔒 Unlock Admin to Create" : "+ Create User Now";
       createBtn.title = needsUnlock ? "Enter your admin password at the top first" : "Create standard user account now";
+    }
+    const shareBtn = $("btnSanitizeSharedDir");
+    if (shareBtn && shareBtn.dataset.busy !== "1") {
+      shareBtn.disabled = needsUnlock;
+      shareBtn.textContent = needsUnlock ? "🔒 Unlock Admin to Sanitize" : "🧹 Sanitize & Apply Now";
+      shareBtn.title = needsUnlock
+        ? "Enter your admin password at the top first"
+        : "Apply inheritable all-user write permissions and sanitize existing files & Git repos in this folder";
     }
 
     // Admin Desktop shortcut button
@@ -2623,6 +2641,15 @@
     renderSystemTweaks();
     renderDockConfig();
     $("inputTerminalDefaultDir").value = appState.terminalDefaultDir || "";
+    const defSharedDir = appState.data?.system?.default_shared_dir || "/shared";
+    if (!appState.sharedWritableDir) appState.sharedWritableDir = defSharedDir;
+    const sharedInp = $("inputSharedWritableDir");
+    if (sharedInp) {
+      sharedInp.placeholder = defSharedDir;
+      if (document.activeElement !== sharedInp) sharedInp.value = appState.sharedWritableDir;
+    }
+    const sharedChk = $("chkQueueSharedWritableDir");
+    if (sharedChk) sharedChk.checked = Boolean(appState.sharedWritableDirEnabled);
     renderCatalog();
     renderUsers();
     renderPowerControls();
@@ -2987,6 +3014,67 @@
       markProfileChanged(hasVal ? ["apply_terminal_default_dir"] : [], hasVal ? [] : ["apply_terminal_default_dir"]);
     });
 
+    $("inputSharedWritableDir")?.addEventListener("input", (e) => {
+      appState.sharedWritableDir = e.target.value;
+      const hasVal = Boolean(e.target.value.trim());
+      if (appState.sharedWritableDirEnabled) {
+        markProfileChanged(hasVal ? ["apply_shared_writable_dir"] : [], hasVal ? [] : ["apply_shared_writable_dir"]);
+      }
+    });
+
+    $("chkQueueSharedWritableDir")?.addEventListener("change", (e) => {
+      appState.sharedWritableDirEnabled = Boolean(e.target.checked);
+      const hasVal = Boolean((appState.sharedWritableDir || "").trim());
+      const shouldQueue = appState.sharedWritableDirEnabled && hasVal;
+      markProfileChanged(shouldQueue ? ["apply_shared_writable_dir"] : [], shouldQueue ? [] : ["apply_shared_writable_dir"]);
+    });
+
+    $("btnSanitizeSharedDir")?.addEventListener("click", async () => {
+      if (isAdminLocked()) {
+        focusAdminUnlock();
+        return;
+      }
+      const dirVal = ($("inputSharedWritableDir")?.value || appState.sharedWritableDir || appState.data?.system?.default_shared_dir || "").trim();
+      const msgEl = $("sharedDirStatusMsg");
+      if (!dirVal) {
+        if (msgEl) {
+          msgEl.className = "form-msg err";
+          msgEl.textContent = "Please enter a directory path first.";
+        }
+        return;
+      }
+      const btn = $("btnSanitizeSharedDir");
+      btn.dataset.busy = "1";
+      btn.disabled = true;
+      btn.textContent = "Sanitizing…";
+      if (msgEl) msgEl.className = "form-msg hidden";
+      try {
+        const res = await api("/api/system/sanitize-shared-folder", "POST", { directory: dirVal });
+        appState.sharedWritableDir = res.directory || dirVal;
+        appState.sharedWritableDirEnabled = true;
+        appState.cartIds.delete("apply_shared_writable_dir");
+        if (res.profile_diff) appState.profileDiff = res.profile_diff;
+        renderAll();
+        saveProfileNow();
+        if (msgEl) {
+          msgEl.className = "form-msg ok";
+          msgEl.textContent = res.message || `Sanitized "${dirVal}" for all logged-in users.`;
+        }
+        toast(res.message || `Sanitized "${dirVal}"`);
+        setImmediateStatus("ok", res.message || `Sanitized shared folder "${dirVal}"`);
+      } catch (err) {
+        if (msgEl) {
+          msgEl.className = "form-msg err";
+          msgEl.textContent = err.message;
+        }
+        toast(`Sanitize failed: ${err.message}`, "err");
+        setImmediateStatus("err", `Shared folder sanitize failed: ${err.message}`);
+      } finally {
+        delete btn.dataset.busy;
+        renderSystemHeader();
+      }
+    });
+
     $("btnAddAllDiffs")?.addEventListener("click", () => {
       const pending = appState.profileDiff?.pending_items || [];
       let added = 0;
@@ -3290,6 +3378,11 @@
         });
         appState.data.users = res.users;
         syncUserConfigDefaults(res.users, appState.data.user_tasks || []);
+        const newCfg = appState.userConfigs[uname];
+        if (newCfg) {
+          for (const tid of (newCfg.tasks || [])) appState.cartIds.add(userStepId(uname, tid));
+          if ((newCfg.privacy_options || []).length) appState.cartIds.add(userStepId(uname, "privacy"));
+        }
         if (res.profile_diff) {
           appState.profileDiff = res.profile_diff;
           appState.diffBannerDismissed = false;
@@ -3315,7 +3408,7 @@
         clearSecretValue(passEl);
         clearSecretValue(confEl);
         msgEl.className = "form-msg ok";
-        msgEl.textContent = `User "${uname}" created immediately. Configure its tasks/tweaks below, then run Step 3 to apply them.`;
+        msgEl.textContent = `User "${uname}" created immediately and default setup tasks queued for Step 3. Adjust tasks/tweaks below if needed, then run Step 3.`;
         toast(`Created user "${uname}"`);
         setImmediateStatus("ok", `Created user "${uname}"`);
       } catch (err) {

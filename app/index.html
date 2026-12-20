@@ -149,6 +149,25 @@
               </div>
             </div>
           </div>
+
+          <!-- Shared Writable Folder & Permission Sanitizer (All Logged-In Users + Inheritance) -->
+          <div class="card dev-terminal-card" id="sharedFolderSection">
+            <div class="dev-terminal-row">
+              <div style="flex: 1 1 320px;">
+                <div style="font-weight:700; font-size:14px;">🤝 Shared Writable Folder &amp; Permission Sanitizer <span class="pill pill-accent" style="margin-left:6px;">All Users</span></div>
+                <p class="muted">Makes the selected folder accessible &amp; writable to every logged-in account with inheritable permissions for newly created files, and sanitizes all existing contents &amp; Git repos inside.</p>
+              </div>
+              <div class="shared-folder-controls">
+                <input type="text" id="inputSharedWritableDir" class="wallpaper-input" placeholder="/Users/Shared" />
+                <button type="button" class="btn btn-primary btn-sm" id="btnSanitizeSharedDir">🧹 Sanitize &amp; Apply Now</button>
+                <label class="toggle-inline">
+                  <input type="checkbox" id="chkQueueSharedWritableDir" />
+                  <span>Include in Setup Queue</span>
+                </label>
+              </div>
+            </div>
+            <div class="form-msg hidden" id="sharedDirStatusMsg" style="margin-top:8px;"></div>
+          </div>
         </div>
 
         <!-- Zone 2: Software Catalog (Presets, Upgrade & Search directly beside the apps they control) -->

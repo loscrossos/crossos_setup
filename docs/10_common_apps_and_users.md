@@ -106,11 +106,14 @@ All of these are also integrated into the Control Center UI, and can be run stan
 | OS | Script | Purpose |
 | --- | --- | --- |
 | **Windows** | `winuser_account_debloat.bat` | Per-user removal of Windows bloatware (OneDrive, Teams, Copilot, Xbox/GameBar, Bing, Clipchamp, etc.) & GameDVR disable. |
+| **Windows** | `win/installers/admin_share_folder.bat [dir]` | Makes a folder (default `C:\shared`) writable by all local accounts with inheritable NTFS permissions and sanitizes existing contents & Git repos. |
+| **Linux** | `lin/settings/admin_share_folder.sh [dir]` | Makes a folder (default `/shared`) writable by all local accounts (`setgid` + inheritable `setfacl` default ACLs) and sanitizes existing contents & Git repos. |
 | **Linux** | `lin/settings/admin_set_windows_taskswitcher.sh` | Enables Windows-style Alt+Tab switching system-wide (GNOME dconf + KDE Plasma thumbnail grid). |
 | **Linux** | `lin/settings/adminset_user_wallpaper.sh <user> <image>` | Sets a KDE Plasma wallpaper for a specific user from admin. |
 | **Linux** | `lin/settings/admin_mouse_volbuttons.sh` | Maps Logitech M705 side mouse buttons 8/9 to Volume Down/Up on X11. |
 | **Linux** | `lin/settings/user_autohide_taskbat.sh` | Auto-hides the KDE Plasma taskbar for the current user. |
 | **Linux** | `lin/settings/user_set_taskswitcher_to_grid.sh` | Sets KDE KWin Alt+Tab layout to thumbnail grid for the current user. |
+| **macOS** | `mac/settings/admin_share_folder.sh [dir]` | Makes a folder (default `/Users/Shared`) writable by all local accounts (`group:staff` inheritable ACLs) and sanitizes existing contents & Git repos. |
 | **macOS** | `mac/settings/admin_mouse_scroll_windows.sh` | Disables macOS Natural scrolling globally (`0644` global plist + all local users). |
 | **macOS** | `mac/settings/admin_autohide_menubar.sh` | Auto-hides the macOS top menu bar globally (Desktop & Full Screen) for all users. |
 | **macOS** | `mac/installers/install_app_alttab.sh` | Silently installs AltTab for Windows-style Alt+Tab window switching on macOS. |

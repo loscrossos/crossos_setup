@@ -512,6 +512,47 @@ def detect_os_key() -> str:
 OS_KEY = detect_os_key()
 
 
+def default_shared_writable_dir() -> str:
+    if OS_KEY == "macos":
+        return "/Users/Shared"
+    if OS_KEY == "windows":
+        return r"C:\shared"
+    return "/shared"
+
+
+def validate_shared_writable_dir(directory: str) -> tuple[bool, str]:
+    """Validate and normalize a target shared writable folder path, rejecting root/system directories."""
+    raw = (directory or "").strip()
+    if not raw:
+        return False, "Shared folder path cannot be empty."
+    if OS_KEY == "windows":
+        norm = raw.replace("/", "\\").rstrip("\\")
+        if re.match(r"^[A-Za-z]:$", norm) or not re.match(r"^[A-Za-z]:\\", norm):
+            return False, f"Please provide an absolute folder path (not a drive root): '{raw}'"
+        protected = {
+            r"c:\windows",
+            r"c:\program files",
+            r"c:\program files (x86)",
+            r"c:\users",
+            r"c:\programdata",
+        }
+        if norm.lower() in protected:
+            return False, f"Refusing to recursively modify protected Windows system folder: '{norm}'"
+        return True, norm
+
+    norm = raw.rstrip("/") or "/"
+    if not norm.startswith("/"):
+        return False, f"Please provide an absolute folder path starting with '/': '{raw}'"
+    protected = {
+        "/", "/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/private",
+        "/Applications", "/Library", "/Users", "/Volumes", "/dev",
+        "/lib", "/lib64", "/boot", "/proc", "/sys", "/opt", "/home", "/root", "/run",
+    }
+    if norm in protected or norm.startswith("/System/"):
+        return False, f"Refusing to recursively modify protected system directory: '{norm}'"
+    return True, norm
+
+
 def run_quick(cmd, timeout: int = 12, env=None) -> tuple[int, str, str]:
     """Run a short detection command safely without raising."""
     try:
@@ -719,6 +760,7 @@ def get_system_info() -> dict:
         "needs_gui_admin_unlock": needs_gui_admin_unlock,
         "desktop_icon_exists": get_admin_desktop_icon_path().exists(),
         "desktop_icon_path": str(get_admin_desktop_icon_path()),
+        "default_shared_dir": default_shared_writable_dir(),
         "warnings": warnings,
     }
 
@@ -2194,8 +2236,8 @@ def get_user_tasks_catalog(sys_info: dict) -> list[dict]:
     tasks = [
         {
             "id": "user_dev_install",
-            "name": "Developer User Setup (IDE Extensions + Git Xet)",
-            "description": "Installs Python, Pylance/Pyright, Mermaid, TOML, Git-Graph, Docker, and VersionLens extensions for VS Code & VSCodium + configures git-xet.",
+            "name": "Developer User Setup (AI CLIs, IDE Extensions & Git Xet)",
+            "description": "Installs per-user AI coding CLIs (Claude Code, OpenCode, Antigravity CLI / agy), Python/Mermaid/TOML/Git-Graph/Docker/VersionLens extensions for VS Code & VSCodium, and configures git-xet.",
             "recommended": True,
             "kind": "dev",
         }
@@ -2511,6 +2553,20 @@ def apply_wallpaper_immediately(username: str, wallpaper_path: str, users: list[
     if rc == 0:
         record_applied_receipt(f"user_wallpaper:{username}", file_sha8(wallpaper_path))
     return rc == 0, ("Wallpaper applied." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper."))
+
+
+def sanitize_shared_folder_immediately(directory: str) -> tuple[bool, str]:
+    """Configure inheritable all-user write permissions and sanitize existing contents/Git repos immediately."""
+    ok_dir, norm_or_err = validate_shared_writable_dir(directory)
+    if not ok_dir:
+        return False, norm_or_err
+    temp_runner = JobRunner()
+    rc = temp_runner._execute_shared_writable_dir({"directory": norm_or_err}, "instant_shared_dir")
+    if rc == 0:
+        record_applied_receipt("shared_writable_dir", norm_or_err)
+        return True, f"Configured & sanitized shared folder '{norm_or_err}' for all logged-in users."
+    tail = "\n".join(temp_runner.logs[-6:]) if temp_runner.logs else ""
+    return False, (tail or f"Failed to configure/sanitize shared folder '{norm_or_err}'.")
 
 
 def apply_avatar_immediately(username: str, avatar_path: str, users: list[dict]) -> tuple[bool, str]:
@@ -2952,6 +3008,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
     dock_explicit_enabled = dock_cfg.get("enabled")
     include_terminal_pin = bool(dock_cfg.get("add_terminal", False)) or bool(apply_system_tweaks and system_tweaks.get("pin_terminal_dock"))
     terminal_default_dir = (payload.get("terminal_default_dir") or "").strip()
+    shared_writable_dir = (payload.get("shared_writable_dir") or "").strip()
 
     # 3. System Settings -> Base Dev -> IDE -> Day-to-Day (ordered cleanly)
     category_order = ["system_settings", "base_dev", "ide", "day_to_day"]
@@ -3026,6 +3083,24 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                 "type": "apply_terminal_default_dir",
                 "directory": terminal_default_dir,
                 "users": [{"username": u["username"], "home": u.get("home", "")} for u in users],
+            },
+        })
+
+    # 3c2. Shared Writable Folder & Permission Sanitizer (All Users + Inheritable ACLs + Git repos)
+    if shared_writable_dir:
+        ok_sd, norm_sd = validate_shared_writable_dir(shared_writable_dir)
+        disp_sd = norm_sd if ok_sd else shared_writable_dir
+        steps.append({
+            "id": "apply_shared_writable_dir",
+            "title": f"Configure & Sanitize Shared Writable Folder ({disp_sd})",
+            "category": "system_settings",
+            "target": "System (All Users)",
+            "mode": "Immediate",
+            "command_preview": f"Apply inheritable all-user write permissions & sanitize existing files/Git repos -> {disp_sd}",
+            "remove_meta": {"kind": "shared_writable_dir"},
+            "_exec": {
+                "type": "apply_shared_writable_dir",
+                "directory": disp_sd,
             },
         })
 
@@ -3390,6 +3465,7 @@ def default_profile() -> dict:
         "selected_apps": [],
         "pinned_apps": [],
         "terminal_default_dir": "",
+        "shared_writable_dir_by_os": {},
         "apply_system_tweaks": False,
         "system_tweaks": {},
         "dock_config": {
@@ -3429,6 +3505,10 @@ def _normalize_profile_dict(raw: dict, existing: dict | None = None) -> dict:
             }
         if isinstance(existing.get("system_tweaks"), dict):
             base["system_tweaks"] = {str(k): bool(v) for k, v in existing["system_tweaks"].items()}
+        if isinstance(existing.get("shared_writable_dir_by_os"), dict):
+            base["shared_writable_dir_by_os"] = {
+                str(k): str(v).strip() for k, v in existing["shared_writable_dir_by_os"].items() if isinstance(v, str)
+            }
 
     if not isinstance(raw, dict):
         return base
@@ -3464,6 +3544,14 @@ def _normalize_profile_dict(raw: dict, existing: dict | None = None) -> dict:
 
     if isinstance(raw.get("terminal_default_dir"), str):
         base["terminal_default_dir"] = raw["terminal_default_dir"].strip()
+
+    if isinstance(raw.get("shared_writable_dir_by_os"), dict):
+        for ok, ov in raw["shared_writable_dir_by_os"].items():
+            if isinstance(ov, str):
+                base["shared_writable_dir_by_os"][str(ok)] = ov.strip()
+    if isinstance(raw.get("shared_writable_dir"), str):
+        os_slot = str(raw.get("os") or OS_KEY)
+        base["shared_writable_dir_by_os"][os_slot] = raw["shared_writable_dir"].strip()
 
     if isinstance(raw.get("apply_system_tweaks"), bool):
         base["apply_system_tweaks"] = raw["apply_system_tweaks"]
@@ -3803,6 +3891,8 @@ def _record_step_receipt(step: dict) -> None:
     elif stype == "apply_terminal_default_dir":
         fp = f"{spec.get('directory', '')}|{','.join(sorted(u.get('username', '') for u in (spec.get('users') or [])))}"
         record_applied_receipt("terminal_default_dir", fp)
+    elif stype == "apply_shared_writable_dir":
+        record_applied_receipt("shared_writable_dir", (spec.get("directory") or "").strip())
     elif stype == "set_default_browser_firefox":
         record_applied_receipt("default_browser_firefox", "1")
     elif stype in ("mac_user_task", "lin_user_task"):
@@ -3857,6 +3947,7 @@ def profile_to_plan_payload(profile: dict, catalog: list[dict], os_tweaks: list[
             "replace_defaults": bool(dc.get("replace_defaults", False)),
         },
         "terminal_default_dir": (profile.get("terminal_default_dir") or "").strip(),
+        "shared_writable_dir": ((profile.get("shared_writable_dir_by_os") or {}).get(OS_KEY) or "").strip(),
         "snap_cleanup": dict(profile.get("snap_cleanup") or {}),
         "apply_system_tweaks": bool(profile.get("apply_system_tweaks", False)),
         "system_tweaks": sys_tw,
@@ -3997,6 +4088,10 @@ def compute_profile_diff(
             fp = f"{tdir}|{','.join(sorted(u.get('username', '') for u in (spec.get('users') or [])))}"
             is_applied = _has_receipt(receipts, "terminal_default_dir", fp)
             detail = f"Configured ({tdir})" if is_applied else f"Set to {tdir}"
+        elif kind == "shared_writable_dir":
+            sdir = (spec.get("directory") or "").strip()
+            is_applied = _has_receipt(receipts, "shared_writable_dir", sdir)
+            detail = f"Configured & sanitized ({sdir})" if is_applied else f"Share & sanitize {sdir}"
         elif kind == "user_task":
             u, tid = meta.get("username", ""), meta.get("task", "")
             is_applied = _has_receipt(receipts, f"user_task:{u}:{tid}", "1")
@@ -4560,6 +4655,9 @@ echo "Snap completely removed and blocked."
         if stype == "apply_terminal_default_dir":
             return self._execute_terminal_default_dir(spec, sid)
 
+        if stype == "apply_shared_writable_dir":
+            return self._execute_shared_writable_dir(spec, sid)
+
         if stype == "set_default_browser_firefox":
             return self._execute_default_browser_firefox(spec, sid)
 
@@ -4765,7 +4863,11 @@ echo "Applied os_dark_mode=disable for {uname}"
             task = spec["task"]
             if task == "user_dev_install":
                 script = str(REPO_ROOT / "mac" / "user_dev_install.sh")
-                return self._run_subprocess(["sudo", "-H", "-u", uname, "bash", script], sid)
+                return self._run_subprocess(
+                    ["bash", "-c", 'sudo createhomedir -c -u "$CROSSOS_U" >/dev/null 2>&1 || true; sudo -H -u "$CROSSOS_U" bash "$CROSSOS_SCRIPT"'],
+                    sid,
+                    env={"CROSSOS_U": uname, "CROSSOS_SCRIPT": script},
+                )
             return 0
 
         if stype == "mac_user_privacy":
@@ -5463,6 +5565,22 @@ panels().forEach(function(p) {{
             self.log(f"Wrote Windows 11 Default User taskbar pin layout ({len(pin_nodes)} pin(s), replace={bool(layout_attr)}) to {xml_path}", sid)
             return 0
         return 0
+
+    def _execute_shared_writable_dir(self, spec: dict, sid: str) -> int:
+        """Apply inheritable all-user write permissions and sanitize existing contents/Git repos for a folder."""
+        ok_dir, norm_or_err = validate_shared_writable_dir(spec.get("directory") or "")
+        if not ok_dir:
+            self.log(f"Error: {norm_or_err}", sid)
+            return 1
+        target_dir = norm_or_err
+        if OS_KEY == "macos":
+            script = str(REPO_ROOT / "mac" / "settings" / "admin_share_folder.sh")
+            return self._run_subprocess(["bash", script, target_dir], sid)
+        if OS_KEY == "linux":
+            script = str(REPO_ROOT / "lin" / "settings" / "admin_share_folder.sh")
+            return self._run_subprocess(["bash", script, target_dir], sid)
+        script = str(REPO_ROOT / "win" / "installers" / "admin_share_folder.bat")
+        return self._run_subprocess(["cmd", "/c", script, target_dir], sid)
 
     def _execute_terminal_default_dir(self, spec: dict, sid: str) -> int:
         """Configure default interactive Terminal / CMD starting directory safely (never breaks non-interactive scripts)."""
@@ -6833,6 +6951,15 @@ def make_handler(state: CrossOSState):
                 ok, msg = create_admin_desktop_shortcut()
                 state.sys_info["desktop_icon_exists"] = get_admin_desktop_icon_path().exists()
                 self._send_json({"ok": ok, "message": msg, "desktop_icon_exists": state.sys_info["desktop_icon_exists"]}, status=200 if ok else 400)
+                return
+
+            if route == "/api/system/sanitize-shared-folder":
+                if _block_if_admin_locked("Configuring and sanitizing a shared folder"):
+                    return
+                target_dir = (body.get("directory") or default_shared_writable_dir()).strip()
+                ok, msg = sanitize_shared_folder_immediately(target_dir)
+                diff = state.refresh_profile_diff()
+                self._send_json({"ok": ok, "message": msg, "directory": target_dir, "profile_diff": diff}, status=200 if ok else 400)
                 return
 
             if route == "/api/update/check":

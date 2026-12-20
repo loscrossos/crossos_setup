@@ -22,6 +22,7 @@ This setup uses standard native Python (native Windows — no WSL required) with
 - **Multiple Python Versions (3.8 – 3.14)**: Installed side-by-side so legacy and cutting-edge AI projects can each use their exact required Python version inside virtual environments.
 - **Core Dev CLI Tools**: Git (with LF line endings & long paths), Git LFS, Git Xet, GitHub CLI (`gh`), `wget`, `curl`, FFmpeg, eSpeak-NG, and Silver Searcher (`ag`).
 - **IDEs & Extensions**: Visual Studio Code and telemetry-free VSCodium, with curated Python/Markdown/TOML/Git/Docker extensions installed per developer user account.
+- **Per-User AI Coding CLIs**: **Claude Code (`claude`)**, **OpenCode (`opencode`)**, and **Google Antigravity CLI (`agy`)**, installed per developer account via `user_dev_install` so built-in auto-updates work without admin privileges.
 
 ---
 
@@ -66,11 +67,14 @@ This setup uses standard native Python (native Windows — no WSL required) with
 
 CrossOS Setup follows a secure admin/user split: system packages are installed once from an **Admin** account, while day-to-day programming runs under a **Standard (non-admin)** user account.
 
-Running `user_dev_install` (either automatically via Step 2 of the Control Center or manually while logged into the developer account) configures `git-xet` and installs these extensions for both **VS Code** and **VSCodium**:
+Running `user_dev_install` (either automatically via Step 2/Step 3 of the Control Center when creating/configuring a user, or manually while logged into the developer account) configures `git-xet`, installs per-user AI coding CLIs (so built-in auto-updates work without admin rights), and installs curated extensions for both **VS Code** and **VSCodium**:
 
-| Category | Extension / Setting | macOS | Windows | Linux | Notes |
+| Category | Tool / Extension / Setting | macOS | Windows | Linux | Notes |
 | --- | --- | :---: | :---: | :---: | --- |
 | Setting | Show File Extensions | *(OS Tweak)* | x | PI | Also configurable system-wide or per-user in the Control Center |
+| AI CLI | **Claude Code (`claude`)** | x | x | x | Official per-user native installer (`claude.ai/install.sh` / `install.ps1`) with auto-updates |
+| AI CLI | **OpenCode (`opencode`)** | x | x | x | Official per-user installer (`opencode.ai/v2/install` on macOS/Linux; user-scoped WinGet `Anomaly.OpenCode` with GitHub release fallback on Windows) |
+| AI CLI | **Google Antigravity CLI (`agy`)** | x | x | x | Official per-user native installer (`antigravity.google/cli/install.sh` / `install.ps1`) with auto-updates |
 | IDE Plugin | `ms-python.python` | x | x | x | Python language support & debugging |
 | IDE Plugin | `ms-python.vscode-pylance` | x | x | x | Code intelligence & autocomplete (VS Code only) |
 | IDE Plugin | `ms-pyright.pyright` | x | x | x | Open-source type checker / autocomplete for VSCodium |

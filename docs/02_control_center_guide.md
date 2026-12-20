@@ -83,6 +83,7 @@ Every tweak shows its live detected status (**`Currently: On`**, **`Currently: O
 - **Default Terminal / CMD Starting Folder**: Enter any directory (e.g., `C:\dev` on Windows, `~/dev` on macOS/Linux) so new interactive terminal windows open directly in your workspace folder:
   - **Windows**: Updates Windows Terminal `settings.json`, `Command Prompt.lnk` working directory, and interactive PowerShell `$PROFILE` *(never touches `Command Processor\AutoRun` so scripts are never broken)*.
   - **Linux / macOS**: Adds a clean guarded interactive-only block to `.bashrc` / `.zshrc` (and `/etc/skel/.bashrc` on Linux).
+- **Shared Writable Folder & Permission Sanitizer**: Makes any chosen directory (defaults to `/Users/Shared` on macOS, `/shared` on Linux, `C:\shared` on Windows) accessible and writable by every logged-in local account with **inheritable permissions** so newly created files & subfolders keep that access, and **sanitizes** all existing files, subfolders, and Git repositories (`core.sharedRepository group` + system `safe.directory`) inside. Run it immediately via **Sanitize & Apply Now**, queue it in Step 3, or invoke the standalone CLI script (`mac/settings/admin_share_folder.sh`, `lin/settings/admin_share_folder.sh`, or `win/installers/admin_share_folder.bat`).
 
 ### Per-App Dock / Taskbar Pinning
 Every supported app card displays a **`📌 Pin`** button. Toggling it schedules pinning that app to the Dock (macOS) or Taskbar/Panel (Windows & Linux) after installation completes.
@@ -108,7 +109,7 @@ Inside an expanded user card:
   - **Delete**: Permanently deletes a non-protected user and their home/profile directory (with confirmation).
 - **User Picture (Avatar)**: Visual image picker (`Browse…` with OS quick roots like `/Library/User Pictures`, `Account Pictures`, `/usr/share/pixmaps`), circular preview, and immediate **Apply** button (`sips` + `dsimport` `JPEGPhoto` on macOS, AccountsService + `~/.face` on Linux, `AccountPicture\Users\<SID>` on Windows).
 - **Desktop Wallpaper**: Visual image picker (`Browse…`), live thumbnail preview, and immediate **Apply** button (on macOS, stages a self-cleaning LaunchAgent automatically if the target user is not currently logged into a GUI session).
-- **User Setup Scripts**: Per-user developer extensions (`user_dev_install`) and Windows per-user debloat (`winuser_account_debloat.bat`).
+- **User Setup Scripts**: Per-user developer setup (`user_dev_install`: Claude Code, OpenCode, Antigravity CLI / `agy`, VS Code & VSCodium extensions, `git-xet`) and Windows per-user debloat (`winuser_account_debloat.bat`). Pre-selected and queued automatically for newly created standard users.
 - **Privacy & First-Login Onboarding** *(collapsible drawer)*:
   - Per-OS checkboxes to skip onboarding wizards and disable tracking/telemetry, with **Disable All** and immediate **Apply Now** (`POST /api/users/apply-privacy`):
     - **Windows**: Skip First-Login OOBE & Welcome Wizard, Disable Advertising ID/Tailored Experiences/Feedback, Disable Location Services, Disable Online Speech/Inking/Typing, Disable App Launch & Activity Tracking.
@@ -136,7 +137,7 @@ Inside an expanded user card:
 Click **Export JSON** in the top bar to save `crossos-profile-<os>.json` (`crossos_profile_version: 2`).
 
 **Included in Export:**
-- Selected apps & system settings, pinned Dock/Taskbar apps, default Terminal/CMD folder, Linux Snap cleanup choices
+- Selected apps & system settings, pinned Dock/Taskbar apps, default Terminal/CMD folder, shared writable folder per OS, Linux Snap cleanup choices
 - System-wide OS tweak selections and post-run power preferences
 - `users_blueprint` for every local account: username, shown name, admin/standard role, selected per-user scripts, avatar path, wallpaper path, Git name/email, privacy options, and per-user OS tweak overrides
 

@@ -430,6 +430,21 @@ input.secret-input {
   margin-top: 0;
 }
 
+.shared-folder-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex: 1 1 400px;
+  justify-content: flex-end;
+}
+
+.shared-folder-controls .wallpaper-input {
+  margin-top: 0;
+  min-width: 220px;
+  flex: 1 1 240px;
+}
+
 /* Pin to Dock / Taskbar Button on App Cards */
 .pin-btn {
   display: inline-flex;

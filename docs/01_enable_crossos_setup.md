@@ -110,13 +110,15 @@ Prefer a video walkthrough of the manual setup? Watch: https://youtu.be/wdZRp-s3
 
 ### 2. Create a Shared Directory Accessible by All Users
 
-Keeping `crossos_setup` in a shared folder lets both your Admin account and your Standard User account run their respective scripts without permission conflicts:
+Keeping `crossos_setup` (and shared projects/repos) in a shared folder lets both your Admin account and your Standard User accounts read and write cleanly without permission conflicts:
 
-| OS | Recommended Path | How to Create (as Admin) |
+| OS | Default Shared Path | Recommended Setup & Sanitizer Script (as Admin) |
 | --- | --- | --- |
-| **macOS** | `/Users/Shared` | Already exists by default |
-| **Windows** | `C:\shared` | `mkdir C:\shared` |
-| **Linux** | `/shared` | `sudo mkdir -p /shared && sudo chmod a+rwx /shared` |
+| **macOS** | `/Users/Shared` | `./mac/settings/admin_share_folder.sh` *(inheritable `staff` ACL + Git repo sanitization)* |
+| **Windows** | `C:\shared` | `win\installers\admin_share_folder.bat` *(inheritable `BUILTIN\Users` NTFS Modify + Git repo sanitization)* |
+| **Linux** | `/shared` | `sudo ./lin/settings/admin_share_folder.sh` *(`setgid` + inheritable POSIX default ACLs + Git repo sanitization)* |
+
+*(You can also configure or re-sanitize any folder at any time in 1 click from Step 1 of the Control Center via **Shared Writable Folder & Permission Sanitizer**.)*
 
 ### 3. Clone the Repository & Enter Your OS Folder
 
