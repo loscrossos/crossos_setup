@@ -19,6 +19,14 @@
     data: null,
     selectedIds: new Set(),
     pinnedIds: new Set(),
+    dockConfig: {
+      enabled: false,
+      add_terminal: true,
+      remove_items: new Set(),
+      add_paths: new Set(),
+      replace_defaults: false,
+      search: "",
+    },
     terminalDefaultDir: "",
     snapCleanup: {
       enabled: false,
@@ -48,6 +56,9 @@
     powerCountdown: null,
     completionDismissed: false,
     completionTimerId: null,
+    immediateFeedback: null, // { kind: "ok" | "err", text: string }
+    lastQueueCount: null,
+    viewingFinishedRun: false,
     sse: null,
     activePreset: "recommended",
   };
@@ -108,9 +119,28 @@
     return `${mb} MB`;
   };
 
+  const hasActiveDockOps = () => {
+    const dc = appState.dockConfig;
+    const anyOp =
+      dc.add_terminal ||
+      appState.pinnedIds.size > 0 ||
+      dc.remove_items.size > 0 ||
+      dc.add_paths.size > 0 ||
+      dc.replace_defaults;
+    return Boolean(dc.enabled && anyOp);
+  };
+
   const buildPayload = () => ({
     selected_ids: Array.from(appState.selectedIds),
     pinned_ids: Array.from(appState.pinnedIds),
+    dock_config: {
+      enabled: Boolean(appState.dockConfig.enabled),
+      add_terminal: Boolean(appState.dockConfig.add_terminal),
+      remove_items: Array.from(appState.dockConfig.remove_items),
+      add_catalog_ids: Array.from(appState.pinnedIds),
+      add_paths: Array.from(appState.dockConfig.add_paths),
+      replace_defaults: Boolean(appState.dockConfig.replace_defaults),
+    },
     terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
     snap_cleanup: appState.snapCleanup,
     apply_system_tweaks: appState.applySystemTweaks,
@@ -253,9 +283,22 @@
       $("inputTerminalDefaultDir").placeholder = "e.g. ~/dev or /shared/dev (leave blank for Linux default)";
     }
 
-    // Show macOS admin unlock bar if on macOS and sudo askpass password is not cached yet
+    // Show unified GUI admin unlock bar on macOS & Linux when not yet unlocked/elevated
     const macAuth = $("macosAuthBanner");
-    if (sys.os === "macos" && !sys.macos_sudo_cached) {
+    const needsUnlock =
+      typeof sys.needs_gui_admin_unlock === "boolean"
+        ? sys.needs_gui_admin_unlock
+        : (sys.os === "macos" && !sys.macos_sudo_cached) || (sys.os === "linux" && !sys.is_admin);
+    if (needsUnlock) {
+      const osLabel = sys.os === "macos" ? "macOS" : "Linux";
+      if ($("adminAuthTitle")) $("adminAuthTitle").textContent = `🔐 Enter ${osLabel} Admin Password Once`;
+      if ($("adminAuthDesc")) {
+        $("adminAuthDesc").textContent =
+          sys.os === "macos"
+            ? "Enter your macOS admin password once here (held in memory only) for user management, wallpaper/Dock/system tweaks, and unattended .pkg installs."
+            : "Enter your Linux sudo password once here to elevate the Control Center in place for apt installs, user management, and system tweaks.";
+      }
+      if ($("macosAdminPass")) $("macosAdminPass").placeholder = `${osLabel} admin password`;
       macAuth.classList.remove("hidden");
     } else {
       macAuth.classList.add("hidden");
@@ -304,19 +347,40 @@
     return `${rem}s`;
   };
 
+  const setImmediateStatus = (kind, text) => {
+    appState.immediateFeedback = { kind: kind === "err" ? "err" : "ok", text: String(text || "") };
+    renderCompletionBanner();
+    updateCounters();
+  };
+
+  const clearImmediateStatus = () => {
+    appState.immediateFeedback = null;
+    renderCompletionBanner();
+    updateCounters();
+  };
+
   const renderCompletionBanner = () => {
     const banner = $("completionBanner");
-    const bottomBar = document.querySelector(".bottom-bar");
+    const bottomBar = $("bottomBar") || document.querySelector(".bottom-bar");
     const job = appState.job;
     const finished = job && !job.running && job.finished_at && (job.steps || []).length > 0;
+    const showJobDone = Boolean(finished && !appState.completionDismissed);
+    const imm = appState.immediateFeedback;
 
-    if (!finished || appState.completionDismissed) {
+    if (!showJobDone) {
       banner.classList.add("hidden");
-      bottomBar?.classList.remove("done-ok", "done-warn");
-      $("btnBottomConfirmBanner")?.classList.add("hidden");
       if (appState.completionTimerId) {
         clearInterval(appState.completionTimerId);
         appState.completionTimerId = null;
+      }
+      bottomBar?.classList.remove("done-ok", "done-warn", "done-err");
+      if (imm) {
+        bottomBar?.classList.add(imm.kind === "err" ? "done-err" : "done-ok");
+        $("btnBottomConfirmBanner")?.classList.remove("hidden");
+        $("bottomSummary").textContent =
+          imm.kind === "err" ? `❌ Failed: ${imm.text}` : `✅ Finished: ${imm.text}`;
+      } else {
+        $("btnBottomConfirmBanner")?.classList.add("hidden");
       }
       return;
     }
@@ -330,7 +394,7 @@
     const agoStr = formatDuration(agoSec);
 
     banner.classList.remove("hidden", "status-ok", "status-warn", "status-fail");
-    bottomBar?.classList.remove("done-ok", "done-warn");
+    bottomBar?.classList.remove("done-ok", "done-warn", "done-err");
 
     if (cancN > 0 && okN === 0) {
       banner.classList.add("status-fail");
@@ -548,9 +612,14 @@
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const pid = btn.dataset.pinId;
-        if (appState.pinnedIds.has(pid)) appState.pinnedIds.delete(pid);
-        else appState.pinnedIds.add(pid);
+        if (appState.pinnedIds.has(pid)) {
+          appState.pinnedIds.delete(pid);
+        } else {
+          appState.pinnedIds.add(pid);
+          appState.dockConfig.enabled = true;
+        }
         renderCatalog();
+        renderDockConfig();
         updateCounters();
       });
     });
@@ -565,6 +634,7 @@
         else appState.selectedIds.delete(id);
         card.classList.toggle("selected", cb.checked);
         appState.activePreset = "custom";
+        renderDockConfig();
         updateCounters();
       });
     });
@@ -584,6 +654,7 @@
         }
         appState.activePreset = "custom";
         renderCatalog();
+        renderDockConfig();
         updateCounters();
       });
     });
@@ -652,6 +723,204 @@
         appState.systemTweaks[btn.dataset.sysTweak] = btn.dataset.val === "enable";
         renderSystemTweaks();
         renderUsers();
+      });
+    });
+  };
+
+  const renderDockConfig = () => {
+    const sec = $("dockConfigSection");
+    const dock = appState.data?.dock_state;
+    if (!sec || !dock || !dock.supported) {
+      if (sec) sec.classList.add("hidden");
+      return;
+    }
+    sec.classList.remove("hidden");
+
+    const dc = appState.dockConfig;
+    const dockLabel = dock.label || "Dock";
+    const removable = dock.removable_items || [];
+    const addable = dock.addable_items || [];
+    const filterTxt = (dc.search || "").trim().toLowerCase();
+
+    const remCount = dc.remove_items.size;
+    const addCount = (dc.add_terminal ? 1 : 0) + appState.pinnedIds.size + dc.add_paths.size;
+
+    let removePanelHtml = "";
+    if (dock.supports_replace_defaults) {
+      removePanelHtml = `
+        <div class="dock-panel">
+          <div class="dock-panel-head">
+            <div class="dock-panel-title">🗑 Remove Default ${esc(dockLabel)} Pins</div>
+          </div>
+          <p class="muted" style="margin:0; font-size:12.5px;">On Windows 11, taskbar defaults (Edge, Microsoft Store, etc.) are cleared by setting <code>PinListPlacement="Replace"</code> for new user profiles.</p>
+          <label class="toggle-inline" style="font-weight:600; color:var(--text); margin-top:4px;">
+            <input type="checkbox" id="chkDockReplaceDefaults" ${dc.replace_defaults ? "checked" : ""} />
+            <span>Replace default Windows Taskbar pins with the list on the right</span>
+          </label>
+        </div>`;
+    } else {
+      const remChips = removable.length
+        ? removable
+            .map((item) => {
+              const selected = dc.remove_items.has(item.id);
+              const tag = item.in_current_dock ? "In Dock" : "New User Default";
+              return `
+                <button type="button" class="dock-chip ${selected ? "remove-selected" : ""}" data-dock-rem="${esc(item.id)}" title="${esc(item.path || item.id)}">
+                  <span>${selected ? "✕" : "•"} ${esc(item.name)}</span>
+                  <span class="dock-chip-tag">${esc(tag)}</span>
+                </button>`;
+            })
+            .join("")
+        : `<div class="muted" style="font-size:12.5px;">No existing or default ${esc(dockLabel)} items detected.</div>`;
+
+      removePanelHtml = `
+        <div class="dock-panel">
+          <div class="dock-panel-head">
+            <div class="dock-panel-title">🗑 Remove from ${esc(dockLabel)} ${remCount ? `<span class="pill pill-red" style="margin-left:4px;">${remCount} marked</span>` : ""}</div>
+            <div class="dock-quick-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btnDockRemBloat" title="Select default bloat/media/social apps (Messages, Mail, TV, Music, Maps, etc.)">Select Bloat</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnDockRemAll">All</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btnDockRemClear">Clear</button>
+            </div>
+          </div>
+          <div class="dock-chip-grid">${remChips}</div>
+        </div>`;
+    }
+
+    const filteredAddable = addable.filter((item) => {
+      if (!filterTxt) return true;
+      return (item.name || "").toLowerCase().includes(filterTxt) || (item.path || "").toLowerCase().includes(filterTxt);
+    });
+
+    const addChips = filteredAddable.length
+      ? filteredAddable
+          .map((item) => {
+            let isPinned = false;
+            if (item.kind === "terminal") isPinned = Boolean(dc.add_terminal);
+            else if (item.kind === "catalog") isPinned = appState.pinnedIds.has(item.id);
+            else isPinned = dc.add_paths.has(item.path);
+
+            let tagTxt = "";
+            if (item.kind === "terminal") tagTxt = item.in_current_dock ? "System · In Dock" : "System Tool";
+            else if (item.installed) tagTxt = item.in_current_dock ? "Installed · In Dock" : "Installed";
+            else if (item.kind === "catalog" && appState.selectedIds.has(item.id)) tagTxt = "Will Install";
+            else tagTxt = "Not Installed";
+
+            return `
+              <button type="button" class="dock-chip ${isPinned ? "pin-selected" : ""}" data-dock-add-kind="${esc(item.kind)}" data-dock-add-id="${esc(item.id)}" data-dock-add-path="${esc(item.path || "")}" title="${esc(item.path || item.name)}">
+                <span>${isPinned ? "📌" : "+"} ${esc(item.name)}</span>
+                <span class="dock-chip-tag">${esc(tagTxt)}</span>
+              </button>`;
+          })
+          .join("")
+      : `<div class="muted" style="font-size:12.5px;">No apps match "${esc(dc.search)}".</div>`;
+
+    sec.innerHTML = `
+      <div class="card-header" style="margin-bottom:4px;">
+        <div>
+          <h2>📌 ${esc(dockLabel)} Configuration <span class="pill pill-accent" style="margin-left:6px;">All Users</span></h2>
+          <p class="muted">Remove unwanted default ${esc(dockLabel)} items and pin Terminal or installed/selected apps (Firefox, VS Code, etc.) for all existing and newly created users. Included in Export JSON.</p>
+        </div>
+        <label class="toggle-inline" style="font-weight:700; color:var(--text);">
+          <input type="checkbox" id="chkApplyDockConfig" ${dc.enabled ? "checked" : ""} />
+          <span>Apply ${esc(dockLabel)} changes</span>
+        </label>
+      </div>
+      <div class="dock-panels ${dc.enabled ? "" : "hidden"}">
+        ${removePanelHtml}
+        <div class="dock-panel">
+          <div class="dock-panel-head">
+            <div class="dock-panel-title">📌 Add / Pin to ${esc(dockLabel)} ${addCount ? `<span class="pill pill-accent" style="margin-left:4px;">${addCount} pinned</span>` : ""}</div>
+            <div class="dock-quick-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="btnDockAddClear">Clear Pins</button>
+            </div>
+          </div>
+          <input type="search" id="inputDockAddSearch" class="dock-search" placeholder="Filter Terminal, Firefox, installed apps…" value="${esc(dc.search || "")}" />
+          <div class="dock-chip-grid">${addChips}</div>
+        </div>
+      </div>
+    `;
+
+    $("chkApplyDockConfig")?.addEventListener("change", (e) => {
+      appState.dockConfig.enabled = e.target.checked;
+      renderDockConfig();
+      updateCounters();
+    });
+
+    $("chkDockReplaceDefaults")?.addEventListener("change", (e) => {
+      appState.dockConfig.replace_defaults = e.target.checked;
+      updateCounters();
+    });
+
+    $("btnDockRemBloat")?.addEventListener("click", () => {
+      for (const item of removable) {
+        if (item.is_bloat) appState.dockConfig.remove_items.add(item.id);
+      }
+      appState.dockConfig.enabled = true;
+      renderDockConfig();
+      updateCounters();
+    });
+
+    $("btnDockRemAll")?.addEventListener("click", () => {
+      for (const item of removable) appState.dockConfig.remove_items.add(item.id);
+      appState.dockConfig.enabled = true;
+      renderDockConfig();
+      updateCounters();
+    });
+
+    $("btnDockRemClear")?.addEventListener("click", () => {
+      appState.dockConfig.remove_items.clear();
+      renderDockConfig();
+      updateCounters();
+    });
+
+    $("btnDockAddClear")?.addEventListener("click", () => {
+      appState.dockConfig.add_terminal = false;
+      appState.dockConfig.add_paths.clear();
+      appState.pinnedIds.clear();
+      renderCatalog();
+      renderDockConfig();
+      updateCounters();
+    });
+
+    $("inputDockAddSearch")?.addEventListener("input", (e) => {
+      const pos = e.target.selectionStart;
+      appState.dockConfig.search = e.target.value;
+      renderDockConfig();
+      const inp = $("inputDockAddSearch");
+      if (inp) {
+        inp.focus();
+        try { inp.setSelectionRange(pos, pos); } catch {}
+      }
+    });
+
+    sec.querySelectorAll("[data-dock-rem]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.dockRem;
+        if (appState.dockConfig.remove_items.has(id)) appState.dockConfig.remove_items.delete(id);
+        else appState.dockConfig.remove_items.add(id);
+        renderDockConfig();
+        updateCounters();
+      });
+    });
+
+    sec.querySelectorAll("[data-dock-add-kind]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kind = btn.dataset.dockAddKind;
+        const id = btn.dataset.dockAddId;
+        const path = btn.dataset.dockAddPath;
+        if (kind === "terminal") {
+          appState.dockConfig.add_terminal = !appState.dockConfig.add_terminal;
+        } else if (kind === "catalog") {
+          if (appState.pinnedIds.has(id)) appState.pinnedIds.delete(id);
+          else appState.pinnedIds.add(id);
+          renderCatalog();
+        } else if (path) {
+          if (appState.dockConfig.add_paths.has(path)) appState.dockConfig.add_paths.delete(path);
+          else appState.dockConfig.add_paths.add(path);
+        }
+        renderDockConfig();
+        updateCounters();
       });
     });
   };
@@ -725,8 +994,10 @@
           renderUsers();
           updateCounters();
           toast(`Created and restored settings for "${bp.username}"`);
+          setImmediateStatus("ok", `Created user "${bp.username}" & queued saved settings`);
         } catch (err) {
           toast(`Failed to create "${bp.username}": ${err.message}`, "err");
+          setImmediateStatus("err", `Create user "${bp.username}": ${err.message}`);
           btn.disabled = false;
           btn.textContent = "Create & Restore";
         }
@@ -1034,8 +1305,10 @@
           appState.openUserDrawer[u] = null;
           renderUsers();
           toast(`Updated shown name for "${u}"`);
+          setImmediateStatus("ok", `Updated shown name for "${u}" to "${val}"`);
         } catch (err) {
           toast(`Rename failed: ${err.message}`, "err");
+          setImmediateStatus("err", `Rename "${u}": ${err.message}`);
           btn.disabled = false;
         }
       });
@@ -1060,8 +1333,10 @@
           appState.openUserDrawer[u] = null;
           renderUsers();
           toast(`Password updated for "${u}"`);
+          setImmediateStatus("ok", `Password updated for "${u}"`);
         } catch (err) {
           toast(`Password update failed: ${err.message}`, "err");
+          setImmediateStatus("err", `Password update for "${u}": ${err.message}`);
           btn.disabled = false;
         }
       });
@@ -1123,8 +1398,10 @@
           renderUsers();
           updateCounters();
           toast(res.message || `Privacy options applied for "${uname}"`);
+          setImmediateStatus("ok", res.message || `Privacy options applied for "${uname}"`);
         } catch (err) {
           toast(`Privacy update failed: ${err.message}`, "err");
+          setImmediateStatus("err", `Privacy update for "${uname}": ${err.message}`);
           btn.disabled = false;
           btn.textContent = "Apply Now";
         }
@@ -1154,8 +1431,10 @@
         try {
           const res = await api("/api/users/set-wallpaper", "POST", { username: uname, wallpaper_path: wpath });
           toast(res.message || `Wallpaper applied for "${uname}"`);
+          setImmediateStatus("ok", res.message || `Wallpaper applied for "${uname}"`);
         } catch (err) {
           toast(`Wallpaper failed: ${err.message}`, "err");
+          setImmediateStatus("err", `Wallpaper for "${uname}": ${err.message}`);
         } finally {
           btn.disabled = false;
           btn.textContent = "Apply Now";
@@ -1190,8 +1469,10 @@
           appState.data.users = res.users;
           renderUsers();
           toast(res.message || `Updated role for "${uname}"`);
+          setImmediateStatus("ok", res.message || `Updated role for "${uname}"`);
         } catch (err) {
           toast(`Role change failed: ${err.message}`, "err");
+          setImmediateStatus("err", `Role change for "${uname}": ${err.message}`);
           btn.disabled = false;
         }
       });
@@ -1239,8 +1520,10 @@
           appState.sshKeyCache[uname] = await api("/api/users/ssh-key/generate", "POST", { username: uname, email });
           renderUsers();
           toast(`Generated Ed25519 SSH key for "${uname}"`);
+          setImmediateStatus("ok", `Generated Ed25519 SSH key for "${uname}"`);
         } catch (err) {
           toast(`SSH generation failed: ${err.message}`, "err");
+          setImmediateStatus("err", `SSH key for "${uname}": ${err.message}`);
           btn.disabled = false;
           btn.textContent = "Generate Ed25519 Key";
         }
@@ -1285,8 +1568,10 @@
           if (res.users) appState.data.users = res.users;
           renderUsers();
           toast(res.message || `User picture updated for "${uname}"`);
+          setImmediateStatus("ok", res.message || `User picture updated for "${uname}"`);
         } catch (err) {
           toast(`User picture failed: ${err.message}`, "err");
+          setImmediateStatus("err", `User picture for "${uname}": ${err.message}`);
           btn.disabled = false;
           btn.textContent = "Apply";
         }
@@ -1315,8 +1600,10 @@
           renderUsers();
           updateCounters();
           toast(`Deleted user "${uname}"`);
+          setImmediateStatus("ok", `Deleted user "${uname}"`);
         } catch (err) {
           toast(`Delete failed: ${err.message}`, "err");
+          setImmediateStatus("err", `Delete user "${uname}": ${err.message}`);
           btn.disabled = false;
           btn.textContent = "Delete";
         }
@@ -1339,18 +1626,96 @@
     }
   };
 
+  const removePlanStep = (step) => {
+    if (!step) return;
+    const meta = step.remove_meta || {};
+    const kind = meta.kind || "";
+    const uname = meta.username || "";
+
+    if (kind === "snap_cleanup") {
+      appState.snapCleanup.enabled = false;
+    } else if (kind === "snap_pre_firefox") {
+      appState.snapCleanup.install_deb_firefox_first = false;
+    } else if (kind === "snap_backup") {
+      appState.snapCleanup.backup_user_data = false;
+    } else if (kind === "system_tweaks") {
+      appState.applySystemTweaks = false;
+    } else if (kind === "catalog") {
+      appState.selectedIds.delete(meta.id || step.id);
+      appState.activePreset = "custom";
+    } else if (kind === "dock_config") {
+      appState.dockConfig.enabled = false;
+      appState.dockConfig.add_terminal = false;
+      appState.dockConfig.remove_items.clear();
+      appState.dockConfig.add_paths.clear();
+      appState.dockConfig.replace_defaults = false;
+      appState.pinnedIds.clear();
+      if (appState.systemTweaks && "pin_terminal_dock" in appState.systemTweaks) {
+        appState.systemTweaks.pin_terminal_dock = false;
+      }
+    } else if (kind === "terminal_default_dir") {
+      appState.terminalDefaultDir = "";
+      if ($("inputTerminalDefaultDir")) $("inputTerminalDefaultDir").value = "";
+    } else if (kind === "default_browser_firefox") {
+      if (appState.systemTweaks) appState.systemTweaks.default_browser_firefox = false;
+    } else if (kind === "user_all" && uname && appState.userConfigs[uname]) {
+      appState.userConfigs[uname].tasks = [];
+      appState.userConfigs[uname].privacy_options = [];
+      appState.userConfigs[uname].avatar_path = "";
+      appState.userConfigs[uname].wallpaper_path = "";
+      appState.userConfigs[uname].git_name = "";
+      appState.userConfigs[uname].git_email = "";
+      appState.userConfigs[uname].tweak_overrides = {};
+    } else if (kind === "user_task" && uname && appState.userConfigs[uname]) {
+      appState.userConfigs[uname].tasks = (appState.userConfigs[uname].tasks || []).filter((t) => t !== meta.task);
+    } else if (kind === "user_privacy" && uname && appState.userConfigs[uname]) {
+      appState.userConfigs[uname].privacy_options = [];
+    } else if (kind === "user_git" && uname && appState.userConfigs[uname]) {
+      appState.userConfigs[uname].git_name = "";
+      appState.userConfigs[uname].git_email = "";
+    } else if (kind === "user_avatar" && uname && appState.userConfigs[uname]) {
+      appState.userConfigs[uname].avatar_path = "";
+    } else if (kind === "user_wallpaper" && uname && appState.userConfigs[uname]) {
+      appState.userConfigs[uname].wallpaper_path = "";
+    } else if (kind === "user_overrides" && uname && appState.userConfigs[uname]) {
+      appState.userConfigs[uname].tweak_overrides = {};
+    } else if (appState.selectedIds.has(step.id)) {
+      appState.selectedIds.delete(step.id);
+    }
+
+    renderSnapSection();
+    renderSystemTweaks();
+    renderDockConfig();
+    renderCatalog();
+    renderUsers();
+    updateCounters();
+    refreshPlan();
+    toast(`Removed "${step.title}" from queue`);
+  };
+
   const renderPlanAndJob = () => {
     const running = appState.job.running;
     const hasJobSteps = appState.job.steps && appState.job.steps.length > 0;
-    const list = running || hasJobSteps ? appState.job.steps : appState.planSteps;
-    const isLive = running || hasJobSteps;
+    const showJobView = running || (hasJobSteps && appState.viewingFinishedRun);
+    const list = showJobView ? appState.job.steps : appState.planSteps;
+    const isLive = showJobView;
 
     $("btnStartRun").disabled = running || appState.planSteps.length === 0;
     $("btnCancelRun").classList.toggle("hidden", !running);
     $("btnDownloadLog").classList.toggle("hidden", appState.logs.length === 0);
 
+    const backToQueueBtn = $("btnBackToQueue");
+    if (backToQueueBtn) {
+      const canEditQueue = !running && showJobView;
+      backToQueueBtn.classList.toggle("hidden", !canEditQueue);
+      if (canEditQueue) {
+        const qCount = computeQueueCounts().totalJobs;
+        backToQueueBtn.textContent = `🛒 Edit Queue (${qCount})`;
+      }
+    }
+
     const failedCount = (appState.job.steps || []).filter((s) => s.status === "failed" || s.status === "cancelled").length;
-    $("btnRetryFailed").classList.toggle("hidden", running || failedCount === 0);
+    $("btnRetryFailed").classList.toggle("hidden", running || !showJobView || failedCount === 0);
 
     $("consoleDot").classList.toggle("live", running);
 
@@ -1369,7 +1734,7 @@
     } else {
       $("progressWrap").classList.add("hidden");
       $("rebootBanner").classList.add("hidden");
-      $("runTitle").textContent = `Execution Plan Preview (${list.length} step${list.length === 1 ? "" : "s"})`;
+      $("runTitle").textContent = `To-Do Queue & Execution Plan (${list.length} job${list.length === 1 ? "" : "s"})`;
     }
 
     const icons = {
@@ -1381,7 +1746,7 @@
     };
 
     if (!list.length) {
-      $("planList").innerHTML = `<div class="card muted">Nothing selected yet. Go back to Step 1 or Step 2 to select apps, settings, or user tasks.</div>`;
+      $("planList").innerHTML = `<div class="card muted">Your queue is empty. Go back to Step 1 or Step 2 to add apps, settings, Dock changes, or user tasks.</div>`;
       return;
     }
 
@@ -1401,12 +1766,22 @@
                 <span class="pill ${s.mode === "First Login" ? "pill-amber" : "pill-accent"}">${esc(s.mode || "Immediate")}</span>
                 ${dur ? `<span class="pill pill-muted">${dur}</span>` : ""}
                 ${s.exit_code != null && s.exit_code !== 0 ? `<span class="pill pill-red">exit ${s.exit_code}</span>` : ""}
+                ${!isLive ? `<button type="button" class="btn-plan-remove" data-remove-plan-idx="${idx}" title="Remove this job from queue">✕ Remove</button>` : ""}
               </div>
             </div>
             ${appState.showCommands && s.command_preview ? `<div class="plan-cmd">${esc(s.command_preview)}</div>` : ""}
           </div>`;
       })
       .join("");
+
+    if (!isLive) {
+      $("planList").querySelectorAll("[data-remove-plan-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const idx = Number(btn.dataset.removePlanIdx);
+          removePlanStep(appState.planSteps[idx]);
+        });
+      });
+    }
   };
 
   const renderPowerControls = () => {
@@ -1528,35 +1903,91 @@
     $("btnDownloadLog").classList.toggle("hidden", appState.logs.length === 0 && !appState.job?.current_log_name);
   };
 
-  const updateCounters = () => {
-    if (!appState.data) return;
-    const items = appState.data.catalog;
-    const tweaksStep = appState.applySystemTweaks && (appState.data.os_tweaks || []).length > 0 ? 1 : 0;
-    const pinStep = appState.pinnedIds.size > 0 || (appState.applySystemTweaks && appState.systemTweaks.pin_terminal_dock) ? 1 : 0;
+  const computeQueueCounts = () => {
+    const data = appState.data;
+    if (!data) return { sysSteps: 0, userSteps: 0, userConfigsActive: 0, totalJobs: 0, estMb: 0 };
+    const osKey = data.system?.os || "linux";
+    const items = data.catalog || [];
+
+    let snapSteps = 0;
+    let skipLinFirefox = false;
+    if (osKey === "linux" && appState.snapCleanup.enabled) {
+      snapSteps += 1; // snap_purge_all
+      if (appState.snapCleanup.install_deb_firefox_first) {
+        snapSteps += 1;
+        skipLinFirefox = true;
+      }
+      if (appState.snapCleanup.backup_user_data) snapSteps += 1;
+    }
+
+    const tweaksStep = appState.applySystemTweaks && (data.os_tweaks || []).length > 0 ? 1 : 0;
+    const ffDefaultStep = appState.applySystemTweaks && appState.systemTweaks.default_browser_firefox ? 1 : 0;
+    const pinStep = hasActiveDockOps() ? 1 : 0;
     const termStep = (appState.terminalDefaultDir || "").trim() ? 1 : 0;
-    const selCount = appState.selectedIds.size + (appState.snapCleanup.enabled ? 1 : 0) + tweaksStep + pinStep + termStep;
+
+    let appSteps = 0;
     let estMb = 0;
     for (const i of items) {
-      if (appState.selectedIds.has(i.id)) estMb += i.est_mb || 0;
+      if (appState.selectedIds.has(i.id)) {
+        if (!(skipLinFirefox && i.id === "lin_firefox")) appSteps += 1;
+        estMb += i.est_mb || 0;
+      }
     }
-    const userTaskUsers = Object.values(appState.userConfigs).filter((c) => {
-      const hasTasks = (c.tasks || []).length > 0;
+    const sysSteps = snapSteps + tweaksStep + appSteps + pinStep + termStep + ffDefaultStep;
+
+    const existingUsers = new Set((data.users || []).map((u) => u.username));
+    let userSteps = 0;
+    let userConfigsActive = 0;
+    for (const [uname, c] of Object.entries(appState.userConfigs || {})) {
+      if (!existingUsers.has(uname)) continue;
+      const tasksN = (c.tasks || []).length;
       const hasPriv = (c.privacy_options || []).length > 0;
       const hasAv = Boolean((c.avatar_path || "").trim());
       const hasWp = Boolean((c.wallpaper_path || "").trim());
       const hasGit = Boolean((c.git_name || "").trim() || (c.git_email || "").trim());
       const hasOv = Object.values(c.tweak_overrides || {}).some((v) => v === "enable" || v === "disable");
-      return hasTasks || hasPriv || hasAv || hasWp || hasGit || hasOv;
-    }).length;
+      if (!tasksN && !hasPriv && !hasAv && !hasWp && !hasGit && !hasOv) continue;
+      userConfigsActive += 1;
+      userSteps += tasksN + (hasPriv ? 1 : 0) + (hasGit ? 1 : 0) + (hasAv ? 1 : 0) + (hasWp ? 1 : 0) + (hasOv ? 1 : 0);
+    }
 
-    $("badgeApps").textContent = String(selCount);
-    $("badgeUsers").textContent = String(userTaskUsers);
-    $("badgePlan").textContent = String(selCount + userTaskUsers);
+    return { sysSteps, userSteps, userConfigsActive, totalJobs: sysSteps + userSteps, estMb };
+  };
+
+  const updateCounters = () => {
+    if (!appState.data) return;
+    const { sysSteps, userSteps, userConfigsActive, totalJobs, estMb } = computeQueueCounts();
+
+    $("badgeApps").textContent = String(sysSteps);
+    $("badgeUsers").textContent = String(userSteps);
+    $("badgePlan").textContent = String(totalJobs);
+
+    // Update bottom-right shopping-cart style Queue button
+    const cartBtn = $("btnQueueCart");
+    const cartCountEl = $("queueCartCount");
+    if (cartBtn && cartCountEl) {
+      cartCountEl.textContent = String(totalJobs);
+      cartBtn.classList.toggle("has-items", totalJobs > 0);
+      cartBtn.title = totalJobs
+        ? `${totalJobs} queued To-Do job${totalJobs === 1 ? "" : "s"} — click to review, remove items, or run`
+        : "No queued To-Do jobs yet — click to view Review & Run";
+      if (appState.lastQueueCount !== null && appState.lastQueueCount !== totalJobs) {
+        cartBtn.classList.remove("cart-bump");
+        void cartBtn.offsetWidth;
+        cartBtn.classList.add("cart-bump");
+      }
+      appState.lastQueueCount = totalJobs;
+    }
 
     const finished = appState.job && !appState.job.running && appState.job.finished_at && !appState.completionDismissed;
-    if (!finished) {
-      const pinTxt = appState.pinnedIds.size ? ` · 📌 ${appState.pinnedIds.size} pinned` : "";
-      $("bottomSummary").textContent = `${selCount} system item${selCount === 1 ? "" : "s"} · ${userTaskUsers} user config${userTaskUsers === 1 ? "" : "s"}${pinTxt} · ~${formatMB(estMb)}`;
+    if (!finished && !appState.immediateFeedback) {
+      const dockPins = (appState.dockConfig.enabled && appState.dockConfig.add_terminal ? 1 : 0) + appState.pinnedIds.size + appState.dockConfig.add_paths.size;
+      const dockRems = appState.dockConfig.enabled ? appState.dockConfig.remove_items.size : 0;
+      const dockTxt = appState.dockConfig.enabled && (dockPins || dockRems)
+        ? ` · 📌 ${dockPins} pin / ${dockRems} rm`
+        : "";
+      $("bottomSummary").textContent =
+        `${totalJobs} queued job${totalJobs === 1 ? "" : "s"} (${sysSteps} system · ${userSteps} user across ${userConfigsActive} account${userConfigsActive === 1 ? "" : "s"})${dockTxt} · ~${formatMB(estMb)}`;
     }
 
     $("btnPrevStep").classList.toggle("hidden", appState.step === 1);
@@ -1591,6 +2022,7 @@
     renderSystemHeader();
     renderSnapSection();
     renderSystemTweaks();
+    renderDockConfig();
     $("inputTerminalDefaultDir").value = appState.terminalDefaultDir || "";
     renderCatalog();
     renderUsers();
@@ -1626,6 +2058,8 @@
       appState.viewingSavedLog = null;
       appState.powerCountdown = null;
       appState.completionDismissed = false;
+      appState.immediateFeedback = null;
+      appState.viewingFinishedRun = true;
       appState.logs = [];
       renderPowerControls();
       renderLogs();
@@ -1676,12 +2110,13 @@
     es.addEventListener("run_finished", async (e) => {
       appState.job = JSON.parse(e.data);
       appState.completionDismissed = false;
+      appState.viewingFinishedRun = true;
       renderPlanAndJob();
       renderLogs();
       renderCompletionBanner();
       await refreshSavedLogs();
       toast("Setup finished — log saved to disk");
-      await doRescan(true);
+      await doRescan(true, true);
     });
   };
 
@@ -1747,7 +2182,7 @@
   };
 
   // --- Actions ---
-  const doRescan = async (preserveSelections = true) => {
+  const doRescan = async (preserveSelections = true, silentStatus = false) => {
     $("rescanIcon").classList.add("spinning");
     $("btnRescan").disabled = true;
     try {
@@ -1766,8 +2201,10 @@
         await refreshPlan();
       }
       toast("System scan complete");
+      if (!silentStatus) setImmediateStatus("ok", "System re-scan complete");
     } catch (err) {
       toast(`Scan failed: ${err.message}`, "err");
+      if (!silentStatus) setImmediateStatus("err", `System scan: ${err.message}`);
     } finally {
       $("rescanIcon").classList.remove("spinning");
       $("btnRescan").disabled = false;
@@ -1806,6 +2243,8 @@
           power_only_on_success: appState.powerOnlyOnSuccess,
         });
         appState.job = res.job;
+        appState.viewingFinishedRun = true;
+        appState.immediateFeedback = null;
         setStep(3);
         renderPlanAndJob();
         toast("Upgrading all installed apps…");
@@ -1822,8 +2261,10 @@
         if (appState.data?.system) appState.data.system.desktop_icon_exists = Boolean(res.desktop_icon_exists);
         renderSystemHeader();
         toast(res.message || "Desktop icon created");
+        setImmediateStatus("ok", res.message || "Desktop launcher icon created");
       } catch (err) {
         toast(`Desktop icon failed: ${err.message}`, "err");
+        setImmediateStatus("err", `Desktop icon: ${err.message}`);
       } finally {
         btn.disabled = false;
       }
@@ -1874,6 +2315,19 @@
     $("btnPrevStep").addEventListener("click", () => setStep(Math.max(1, appState.step - 1)));
     $("btnNextStep").addEventListener("click", () => setStep(Math.min(3, appState.step + 1)));
 
+    // Online-shop cart Queue button (bottom-right) -> jump straight to editable Step 3 queue
+    $("btnQueueCart")?.addEventListener("click", () => {
+      if (!appState.job.running) appState.viewingFinishedRun = false;
+      setStep(3);
+    });
+
+    $("btnBackToQueue")?.addEventListener("click", () => {
+      if (!appState.job.running) {
+        appState.viewingFinishedRun = false;
+        refreshPlan();
+      }
+    });
+
     document.querySelectorAll(".chip-preset").forEach((btn) => {
       btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
     });
@@ -1897,19 +2351,58 @@
       e.preventDefault();
       const pw = $("macosAdminPass").value;
       const btn = $("btnMacosAuth");
+      const osLabel = appState.data?.system?.os === "macos" ? "macOS" : "Linux";
       btn.disabled = true;
       btn.textContent = "Verifying…";
       try {
-        const res = await api("/api/macos/sudo-auth", "POST", { password: pw });
-        if (appState.data?.system) appState.data.system.macos_sudo_cached = Boolean(res.macos_sudo_cached);
+        const res = await api("/api/admin/unlock", "POST", { password: pw });
         $("macosAdminPass").value = "";
-        renderSystemHeader();
-        toast("macOS admin password cached — .pkg installs will now run unattended!");
+        if (res.restarting) {
+          btn.textContent = "Elevating…";
+          // Wait briefly for Linux server to re-launch elevated on the exact same port & token
+          let fresh = null;
+          for (let i = 0; i < 24; i++) {
+            await new Promise((r) => setTimeout(r, 350));
+            try {
+              const snap = await api("/api/state");
+              if (snap && snap.system && !snap.system.needs_gui_admin_unlock) {
+                fresh = snap;
+                break;
+              }
+            } catch {}
+          }
+          if (fresh) {
+            appState.data = fresh;
+            initSystemTweaksDefaults(fresh.os_tweaks || []);
+            syncUserConfigDefaults(fresh.users || [], fresh.user_tasks || []);
+            connectSSE();
+            renderAll();
+          } else if (appState.data?.system) {
+            appState.data.system.needs_gui_admin_unlock = false;
+            appState.data.system.is_admin = true;
+            renderSystemHeader();
+          }
+          toast(`${osLabel} admin privileges unlocked for this session!`);
+          setImmediateStatus("ok", `${osLabel} admin privileges unlocked for this session`);
+        } else {
+          if (appState.data?.system) {
+            appState.data.system.macos_sudo_cached = Boolean(res.macos_sudo_cached);
+            appState.data.system.needs_gui_admin_unlock = Boolean(res.needs_gui_admin_unlock);
+          }
+          if (Array.isArray(res.os_tweaks) && appState.data) {
+            appState.data.os_tweaks = res.os_tweaks;
+            renderSystemTweaks();
+          }
+          renderSystemHeader();
+          toast(`${osLabel} admin privileges unlocked for this session!`);
+          setImmediateStatus("ok", `${osLabel} admin privileges unlocked for this session`);
+        }
       } catch (err) {
         toast(`Auth failed: ${err.message}`, "err");
+        setImmediateStatus("err", `Admin unlock: ${err.message}`);
       } finally {
         btn.disabled = false;
-        btn.textContent = "Unlock Silent Installs";
+        btn.textContent = "Unlock Admin";
       }
     });
 
@@ -1921,7 +2414,10 @@
     $("btnBannerRetry").addEventListener("click", () => $("btnRetryFailed").click());
     const dismissCompletion = () => {
       appState.completionDismissed = true;
+      appState.immediateFeedback = null;
+      if (!appState.job.running) appState.viewingFinishedRun = false;
       renderCompletionBanner();
+      if (appState.step === 3 && !appState.job.running) refreshPlan();
       updateCounters();
     };
     $("btnBannerDismiss").addEventListener("click", dismissCompletion);
@@ -1929,17 +2425,23 @@
 
     $("btnStartRun").addEventListener("click", async () => {
       appState.job = { running: false, steps: [] };
+      appState.immediateFeedback = null;
+      appState.viewingFinishedRun = true;
       try {
         const res = await api("/api/run", "POST", buildPayload());
         appState.job = res.job;
         renderPlanAndJob();
         toast("Setup started");
       } catch (err) {
+        appState.viewingFinishedRun = false;
         toast(`Could not start: ${err.message}`, "err");
+        setImmediateStatus("err", `Start setup: ${err.message}`);
       }
     });
 
     $("btnRetryFailed").addEventListener("click", async () => {
+      appState.immediateFeedback = null;
+      appState.viewingFinishedRun = true;
       try {
         const res = await api("/api/retry-failed", "POST", {
           post_action: appState.postAction,
@@ -1950,6 +2452,7 @@
         toast("Retrying failed steps");
       } catch (err) {
         toast(`Retry failed: ${err.message}`, "err");
+        setImmediateStatus("err", `Retry failed: ${err.message}`);
       }
     });
 
@@ -2022,11 +2525,19 @@
         };
       });
       const profile = {
-        crossos_profile_version: 2,
+        crossos_profile_version: 3,
         os: appState.data?.system?.os,
         exported_at: new Date().toISOString(),
         selected_ids: Array.from(appState.selectedIds),
         pinned_ids: Array.from(appState.pinnedIds),
+        dock_config: {
+          enabled: Boolean(appState.dockConfig.enabled),
+          add_terminal: Boolean(appState.dockConfig.add_terminal),
+          remove_items: Array.from(appState.dockConfig.remove_items),
+          add_catalog_ids: Array.from(appState.pinnedIds),
+          add_paths: Array.from(appState.dockConfig.add_paths),
+          replace_defaults: Boolean(appState.dockConfig.replace_defaults),
+        },
         terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
         snap_cleanup: appState.snapCleanup,
         apply_system_tweaks: appState.applySystemTweaks,
@@ -2052,8 +2563,27 @@
       try {
         const parsed = JSON.parse(await file.text());
         const validIds = new Set((appState.data?.catalog || []).map((i) => i.id));
-        appState.selectedIds = new Set((parsed.selected_ids || []).filter((id) => validIds.has(id)));
-        appState.pinnedIds = new Set((parsed.pinned_ids || []).filter((id) => validIds.has(id)));
+        const osPrefix = appState.data?.system?.os === "windows" ? "win_" : (appState.data?.system?.os === "macos" ? "mac_" : "lin_");
+        const mapCatalogId = (id) => {
+          if (validIds.has(id)) return id;
+          const mapped = String(id || "").replace(/^(win|lin|mac)_/, osPrefix);
+          return validIds.has(mapped) ? mapped : null;
+        };
+        appState.selectedIds = new Set((parsed.selected_ids || []).map(mapCatalogId).filter(Boolean));
+        const rawPins = [
+          ...(parsed.pinned_ids || []),
+          ...((parsed.dock_config && Array.isArray(parsed.dock_config.add_catalog_ids)) ? parsed.dock_config.add_catalog_ids : []),
+        ];
+        appState.pinnedIds = new Set(rawPins.map(mapCatalogId).filter(Boolean));
+        const impDock = parsed.dock_config && typeof parsed.dock_config === "object" ? parsed.dock_config : null;
+        const legacyTermPin = Boolean(parsed.system_tweaks && parsed.system_tweaks.pin_terminal_dock);
+        appState.dockConfig.remove_items = new Set(Array.isArray(impDock?.remove_items) ? impDock.remove_items.map(String) : []);
+        appState.dockConfig.add_paths = new Set(Array.isArray(impDock?.add_paths) ? impDock.add_paths.map(String) : []);
+        appState.dockConfig.add_terminal = impDock ? Boolean(impDock.add_terminal) : legacyTermPin;
+        appState.dockConfig.replace_defaults = Boolean(impDock?.replace_defaults);
+        appState.dockConfig.enabled = impDock
+          ? Boolean(impDock.enabled)
+          : Boolean(appState.pinnedIds.size > 0 || legacyTermPin);
         appState.terminalDefaultDir = typeof parsed.terminal_default_dir === "string" ? parsed.terminal_default_dir : "";
         if (parsed.snap_cleanup) Object.assign(appState.snapCleanup, parsed.snap_cleanup);
         if (typeof parsed.apply_system_tweaks === "boolean") appState.applySystemTweaks = parsed.apply_system_tweaks;
@@ -2166,10 +2696,12 @@
         msgEl.className = "form-msg ok";
         msgEl.textContent = `User "${uname}" created immediately. Configure its tasks/tweaks below, then run Step 3 to apply them.`;
         toast(`Created user "${uname}"`);
+        setImmediateStatus("ok", `Created user "${uname}"`);
       } catch (err) {
         msgEl.className = "form-msg err";
         msgEl.textContent = err.message;
         toast(`Create user failed: ${err.message}`, "err");
+        setImmediateStatus("err", `Create user "${uname}": ${err.message}`);
       } finally {
         btn.disabled = false;
         btn.textContent = "+ Create User Now";

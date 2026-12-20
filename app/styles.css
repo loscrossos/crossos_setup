@@ -1686,15 +1686,31 @@ html, body {
   border-top-color: rgba(255, 255, 255, 0.25);
 }
 
-.bottom-bar.done-warn .bottom-summary {
+.bottom-bar.done-err {
+  background: linear-gradient(90deg, #dc2626, #be123c);
+  border-top-color: rgba(255, 255, 255, 0.25);
+}
+
+.bottom-bar.done-warn .bottom-summary,
+.bottom-bar.done-err .bottom-summary {
   color: #ffffff;
 }
 
 .bottom-bar.done-ok .btn-ghost,
-.bottom-bar.done-warn .btn-ghost {
+.bottom-bar.done-warn .btn-ghost,
+.bottom-bar.done-err .btn-ghost {
   background: rgba(255, 255, 255, 0.14);
   border-color: rgba(255, 255, 255, 0.32);
   color: #ffffff;
+}
+
+.bottom-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
 }
 
 .btn-confirm-banner {
@@ -1706,6 +1722,10 @@ html, body {
 
 .bottom-bar.done-warn .btn-confirm-banner {
   color: #9a3412;
+}
+
+.bottom-bar.done-err .btn-confirm-banner {
+  color: #991b1b;
 }
 
 .btn-confirm-banner:hover:not(:disabled) {
@@ -1721,7 +1741,100 @@ html, body {
 
 .bottom-actions {
   display: flex;
+  align-items: center;
   gap: 10px;
+  flex-shrink: 0;
+}
+
+/* Online-shop Cart Style Queue Button */
+.btn-queue-cart {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 13px;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 1.5px solid var(--border-strong);
+  color: var(--text);
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+
+.btn-queue-cart.has-items {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.btn-queue-cart:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+}
+
+.btn-queue-cart .cart-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 800;
+  background: var(--border-strong);
+  color: var(--text);
+}
+
+.btn-queue-cart.has-items .cart-count {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.bottom-bar.done-ok .btn-queue-cart,
+.bottom-bar.done-warn .btn-queue-cart,
+.bottom-bar.done-err .btn-queue-cart {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.42);
+  color: #ffffff;
+  box-shadow: none;
+}
+
+.bottom-bar.done-ok .btn-queue-cart .cart-count,
+.bottom-bar.done-warn .btn-queue-cart .cart-count,
+.bottom-bar.done-err .btn-queue-cart .cart-count {
+  background: #ffffff;
+  color: #0f172a;
+}
+
+@keyframes cartBump {
+  0% { transform: scale(1); }
+  35% { transform: scale(1.1); }
+  100% { transform: scale(1); }
+}
+
+.btn-queue-cart.cart-bump {
+  animation: cartBump 0.32s ease;
+}
+
+/* Single-item remove button inside Step 3 Execution Plan list */
+.btn-plan-remove {
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--red) 40%, var(--border));
+  background: transparent;
+  color: var(--red);
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.btn-plan-remove:hover {
+  background: var(--red-soft);
+  border-color: var(--red);
 }
 
 /* Toast */
@@ -1756,6 +1869,125 @@ html, body {
 .spinning {
   display: inline-block;
   animation: spin 0.8s linear infinite;
+}
+
+/* Unified Dock / Taskbar Configuration */
+.dock-card {
+  margin-bottom: 16px;
+}
+
+.dock-panels {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  margin-top: 12px;
+}
+
+.dock-panel {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dock-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dock-panel-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.dock-quick-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dock-search {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.dock-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.dock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.1s ease;
+}
+
+.dock-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-card-hover);
+}
+
+.dock-chip .dock-chip-tag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text-muted) 16%, transparent);
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.dock-chip.remove-selected {
+  border-color: color-mix(in srgb, var(--red) 65%, var(--border));
+  background: var(--red-soft);
+  color: var(--red);
+  text-decoration: line-through;
+}
+
+.dock-chip.remove-selected .dock-chip-tag {
+  background: color-mix(in srgb, var(--red) 20%, transparent);
+  color: var(--red);
+  text-decoration: none;
+}
+
+.dock-chip.pin-selected {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.dock-chip.pin-selected .dock-chip-tag {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+@media (max-width: 920px) {
+  .dock-panels { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 720px) {

@@ -53,20 +53,30 @@ else
     APP_ROOT="$TARGET_DIR"
 fi
 
-# Authenticate once for silent sudo & Homebrew .pkg casks (TeamViewer, VeraCrypt/FUSE-T, etc.).
-# Password is passed via a 0600 one-time temp file that crossos_app.py reads into RAM and deletes immediately.
+# In GUI mode (default), do NOT prompt for the admin password in the terminal — the user enters it once in the Web UI.
+# Only prompt in the terminal when explicitly running in headless/CLI mode (--no-browser, --cli, or CROSSOS_CLI_AUTH=1).
+CLI_AUTH_MODE=0
+if [ "${CROSSOS_CLI_AUTH:-0}" = "1" ]; then
+    CLI_AUTH_MODE=1
+fi
+for arg in "$@"; do
+    case "$arg" in
+        --no-browser|--cli) CLI_AUTH_MODE=1 ;;
+    esac
+done
+
 ASKPASS_ARGS=()
-if [ -t 0 ]; then
-    echo "CrossOS Setup: Enter your macOS admin password once for fully unattended installs (TeamViewer, VeraCrypt/FUSE-T, system tweaks):"
+if [ "$CLI_AUTH_MODE" -eq 1 ] && [ -t 0 ]; then
+    echo "CrossOS Setup (CLI/Headless): Enter your macOS admin password once for unattended installs:"
     for _attempt in 1 2 3; do
         read -r -s -p "Admin password: " ADMIN_PASS
         echo ""
         if [ -z "$ADMIN_PASS" ]; then
-            echo "Skipped — you can also unlock admin installs inside the web UI."
+            echo "Skipped — you can still unlock admin installs inside the web UI."
             break
         fi
         if printf '%s\n' "$ADMIN_PASS" | sudo -S -v 2>/dev/null; then
-            TMP_DIR="$(umask 077 && mktemp -d /tmp/crossos_auth.XXXXXX)"
+            TMP_DIR="$(umask 077 && mktemp -d /tmp/crossos_auth_XXXXXX)"
             PASS_FILE="$TMP_DIR/pass"
             umask 077
             printf '%s' "$ADMIN_PASS" > "$PASS_FILE"
@@ -80,8 +90,6 @@ if [ -t 0 ]; then
         fi
     done
     unset ADMIN_PASS
-else
-    sudo -v || true
 fi
 
 echo "CrossOS Setup: Launching Control Center..."

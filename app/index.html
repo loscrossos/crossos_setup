@@ -65,15 +65,15 @@
       </div>
     </section>
 
-    <!-- macOS Admin Auth Unlock Bar (only shown on macOS if password wasn't cached at launch) -->
+    <!-- Unified Admin Auth Unlock Bar (macOS & Linux GUI-once prompt — terminal never asks in GUI mode) -->
     <section class="macos-auth-banner hidden" id="macosAuthBanner">
       <div>
-        <strong>🔐 Unlock Unattended macOS .pkg Installs (TeamViewer, VeraCrypt / FUSE-T)</strong>
-        <div class="muted">Enter your macOS admin password once (held in memory only) so Homebrew .pkg casks never pause for a password prompt.</div>
+        <strong id="adminAuthTitle">🔐 Enter Admin Password Once</strong>
+        <div class="muted" id="adminAuthDesc">Enter your administrator password once here (held in memory only) for software installs, user management, wallpaper/Dock, and system tweaks.</div>
       </div>
       <form id="macosAuthForm" class="macos-auth-form" autocomplete="off">
-        <input type="password" id="macosAdminPass" placeholder="macOS admin password" required />
-        <button type="submit" class="btn btn-primary btn-sm" id="btnMacosAuth">Unlock Silent Installs</button>
+        <input type="password" id="macosAdminPass" placeholder="Admin password" required />
+        <button type="submit" class="btn btn-primary btn-sm" id="btnMacosAuth">Unlock Admin</button>
       </form>
     </section>
 
@@ -126,6 +126,9 @@
 
         <!-- OS-Specific System-Wide Tweaks (Overrideable Per User in Step 2) -->
         <div class="card tweaks-card hidden" id="systemTweaksSection"></div>
+
+        <!-- Unified Dock / Taskbar Configuration (Remove Items & Pin Terminal / Installed Apps) -->
+        <div class="card dock-card hidden" id="dockConfigSection"></div>
 
         <!-- Developer Terminal Starting Folder (Dev Tweak) -->
         <div class="card dev-terminal-card" id="devTerminalSection">
@@ -205,6 +208,7 @@
             <p class="muted" id="runSubtitle">Review every command before running. System sleep is automatically inhibited while setup executes.</p>
           </div>
           <div class="review-actions">
+            <button class="btn btn-ghost btn-sm hidden" id="btnBackToQueue">Edit Queue</button>
             <button class="btn btn-ghost btn-sm" id="btnToggleCommands">Show Commands</button>
             <button class="btn btn-ghost btn-sm hidden" id="btnDownloadLog">Download Log</button>
             <button class="btn btn-warning btn-sm hidden" id="btnRetryFailed">Retry Failed Only</button>
@@ -297,13 +301,20 @@
       </section>
     </main>
 
-    <!-- Sticky Footer Action Bar -->
-    <footer class="bottom-bar">
-      <div class="bottom-summary" id="bottomSummary">0 items selected</div>
+    <!-- Sticky Footer Status & Action Bar -->
+    <footer class="bottom-bar" id="bottomBar">
+      <div class="bottom-left">
+        <div class="bottom-summary" id="bottomSummary">0 items queued</div>
+        <button class="btn btn-confirm-banner btn-sm hidden" id="btnBottomConfirmBanner" title="Confirm and dismiss status">✓ Confirm</button>
+      </div>
       <div class="bottom-actions">
-        <button class="btn btn-confirm-banner hidden" id="btnBottomConfirmBanner" title="Confirm and dismiss completion banner">✓ Confirm</button>
         <button class="btn btn-ghost hidden" id="btnPrevStep">← Back</button>
         <button class="btn btn-primary" id="btnNextStep">Next: Users →</button>
+        <button type="button" class="btn btn-queue-cart" id="btnQueueCart" title="View & edit queued To-Do jobs in Review & Run">
+          <span class="cart-icon" aria-hidden="true">🛒</span>
+          <span class="cart-label">Queue</span>
+          <span class="cart-count" id="queueCartCount">0</span>
+        </button>
       </div>
     </footer>
   </div>

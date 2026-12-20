@@ -18,6 +18,7 @@ import http.server
 import json
 import os
 import platform
+import plistlib
 import queue
 import re
 import secrets
@@ -274,7 +275,7 @@ class MacSudoManager:
             except OSError:
                 pass
             try:
-                if p.parent.name.startswith("crossos_auth_"):
+                if p.parent.name.startswith(("crossos_auth_", "crossos_auth.")):
                     p.parent.rmdir()
             except OSError:
                 pass
@@ -282,6 +283,20 @@ class MacSudoManager:
             return False
         ok, _ = self.set_password(pw, verify=False)
         return ok
+
+    def export_to_temp_file(self) -> str:
+        """Write cached password to a one-time 0600 temp file for preserving auth across self-update restart."""
+        if OS_KEY != "macos":
+            return ""
+        with self._lock:
+            if not self._password:
+                return ""
+            d = Path(tempfile.mkdtemp(prefix="crossos_auth_"))
+            os.chmod(d, 0o700)
+            p = d / "pass"
+            p.write_text(self._password, encoding="utf-8")
+            os.chmod(p, 0o600)
+            return str(p)
 
     def get_askpass_path(self) -> str:
         if OS_KEY != "macos":
@@ -667,12 +682,15 @@ def get_system_info() -> dict:
         warnings.append(f"Low disk space ({free_gb} GB free). Full developer setup (especially CUDA/MSVC) can need 20+ GB.")
     if OS_KEY == "windows" and not is_admin():
         warnings.append("Not running as Administrator — machine-wide installs and user management will fail. Relaunch elevated.")
-    if OS_KEY == "linux" and os.geteuid() != 0:
-        warnings.append("Not running with root/sudo privileges — launch via start_linux.sh or `sudo python3 crossos_app.py`.")
     if OS_KEY == "macos" and os.geteuid() == 0:
         warnings.append("Running as root on macOS — Homebrew refuses root; commands will automatically drop to your admin user where needed.")
     if not pkg_mgr["available"]:
         warnings.append(f"Package manager ({pkg_mgr['name']}) not detected yet.")
+
+    needs_gui_admin_unlock = (
+        (OS_KEY == "macos" and not MAC_SUDO.is_cached())
+        or (OS_KEY == "linux" and os.geteuid() != 0)
+    )
 
     return {
         "os": OS_KEY,
@@ -691,6 +709,7 @@ def get_system_info() -> dict:
         "repo_root": str(REPO_ROOT),
         "app_version": APP_VERSION,
         "macos_sudo_cached": MAC_SUDO.is_cached() if OS_KEY == "macos" else True,
+        "needs_gui_admin_unlock": needs_gui_admin_unlock,
         "desktop_icon_exists": get_admin_desktop_icon_path().exists(),
         "desktop_icon_path": str(get_admin_desktop_icon_path()),
         "warnings": warnings,
@@ -1658,14 +1677,6 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "current_state": False,
                 "supports_user_override": False,
             },
-            {
-                "id": "pin_terminal_dock",
-                "name": "Pin Terminal / CMD to Taskbar",
-                "description": "Adds Windows Terminal & Command Prompt to the Taskbar layout for new/all users.",
-                "default_enabled": True,
-                "current_state": Path(r"C:\Users\Default\AppData\Local\Microsoft\Windows\Shell\LayoutModification.xml").exists(),
-                "supports_user_override": True,
-            },
         ])
     elif OS_KEY == "linux":
         switcher_ok = Path("/etc/dconf/db/local.d/00-windows-alt-tab").exists() or Path("/etc/xdg/kwinrc").exists()
@@ -1701,14 +1712,6 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
             "current_state": False,
             "supports_user_override": False,
         })
-        tweaks.append({
-            "id": "pin_terminal_dock",
-            "name": "Pin Terminal to Taskbar / Dock",
-            "description": "Pins Konsole (KDE) or GNOME Terminal/Console to the panel/dock for all users.",
-            "default_enabled": True,
-            "current_state": False,
-            "supports_user_override": True,
-        })
         if "kde" in sys_info.get("desktop", "").lower() or shutil.which("kwriteconfig6") or shutil.which("kwriteconfig5"):
             tweaks.append({
                 "id": "lin_kde_autohide",
@@ -1731,7 +1734,6 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
         pah_ok, _ = _detect_mac_pref_all_users("NSGlobalDomain", "ApplePressAndHoldEnabled", {"0", "false"}, check_global=False)
         kb_ok = kr_ok and pah_ok
         kb_detail = kr_detail if not kr_ok else ("Enabled" if kb_ok else "Partial (Press-and-Hold still on)")
-        rc_dk, out_dk, _ = run_quick(["defaults", "read", "com.apple.dock", "persistent-apps"])
         tweaks.extend([
             {
                 "id": "mac_scroll_windows",
@@ -1786,16 +1788,267 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
                 "current_state": False,
                 "supports_user_override": False,
             },
-            {
-                "id": "pin_terminal_dock",
-                "name": "Pin Terminal to Dock",
-                "description": "Adds /System/Applications/Utilities/Terminal.app to the macOS Dock for all users.",
-                "default_enabled": True,
-                "current_state": (rc_dk == 0 and "Terminal.app" in out_dk),
-                "supports_user_override": True,
-            },
         ])
     return tweaks
+
+
+_MAC_DOCK_CLUTTER_BASENAMES = {
+    "messages.app", "mail.app", "maps.app", "photos.app", "facetime.app", "phone.app",
+    "calendar.app", "contacts.app", "reminders.app", "notes.app", "tv.app", "music.app",
+    "podcasts.app", "news.app", "freeform.app", "games.app", "app store.app",
+    "iphone mirroring.app", "keynote.app", "keynote creator studio.app",
+    "numbers.app", "numbers creator studio.app", "pages.app", "pages creator studio.app",
+}
+
+
+def _mac_dock_url_to_path(raw: str) -> str:
+    if not raw:
+        return ""
+    s = raw.strip()
+    if s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlparse(s).path)
+    return s.rstrip("/")
+
+
+def _read_mac_dock_apps(plist_path: Path) -> list[dict]:
+    items: list[dict] = []
+    if not plist_path.is_file():
+        return items
+    try:
+        with plist_path.open("rb") as f:
+            data = plistlib.load(f)
+    except Exception:
+        return items
+    for entry in data.get("persistent-apps") or []:
+        if not isinstance(entry, dict):
+            continue
+        td = entry.get("tile-data") or {}
+        fd = td.get("file-data") or {}
+        raw_url = fd.get("_CFURLString") or ""
+        app_path = _mac_dock_url_to_path(raw_url)
+        if not app_path:
+            continue
+        base = os.path.basename(app_path)
+        label = (td.get("file-label") or "").strip() or (base[:-4] if base.lower().endswith(".app") else base)
+        items.append({
+            "id": base,
+            "name": label,
+            "path": app_path,
+            "bundle_id": (td.get("bundle-identifier") or "").strip(),
+        })
+    return items
+
+
+def inspect_dock_state(catalog: list[dict]) -> dict:
+    """Inspect current & OS-default Dock / Taskbar items and build unified removable & addable lists."""
+    if OS_KEY == "macos":
+        admin_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        home = Path(f"/Users/{admin_user}") if admin_user and admin_user != "root" else Path.home()
+        cur_apps = _read_mac_dock_apps(home / "Library" / "Preferences" / "com.apple.dock.plist")
+        def_apps = _read_mac_dock_apps(Path("/System/Library/CoreServices/Dock.app/Contents/Resources/default.plist"))
+
+        cur_keys = {a["id"].lower() for a in cur_apps}
+        def_keys = {a["id"].lower() for a in def_apps}
+
+        removable: list[dict] = []
+        seen_rem: set[str] = set()
+        for src in (cur_apps, def_apps):
+            for a in src:
+                k = a["id"].lower()
+                if k in seen_rem:
+                    continue
+                seen_rem.add(k)
+                removable.append({
+                    "id": a["id"],
+                    "name": a["name"],
+                    "path": a["path"],
+                    "in_current_dock": k in cur_keys,
+                    "is_default": k in def_keys,
+                    "is_bloat": k in _MAC_DOCK_CLUTTER_BASENAMES,
+                })
+
+        addable: list[dict] = []
+        seen_add_bases: set[str] = set()
+
+        # 1. Terminal first (consolidated from OS Tweaks)
+        term_path = "/System/Applications/Utilities/Terminal.app"
+        term_base = "terminal.app"
+        seen_add_bases.add(term_base)
+        addable.append({
+            "id": "__terminal__",
+            "kind": "terminal",
+            "name": "Terminal",
+            "path": term_path,
+            "installed": os.path.exists(term_path),
+            "in_current_dock": term_base in cur_keys,
+            "recommended": True,
+        })
+
+        # 2. Catalog pinnable apps (Firefox, VS Code, GIMP, etc.)
+        for item in catalog:
+            pid = item["id"]
+            mac_app = (APP_PIN_TARGETS.get(pid) or {}).get("mac_app")
+            if not mac_app:
+                continue
+            base = os.path.basename(mac_app).lower()
+            seen_add_bases.add(base)
+            addable.append({
+                "id": pid,
+                "kind": "catalog",
+                "name": item["name"],
+                "path": mac_app,
+                "installed": bool(item.get("installed")),
+                "in_current_dock": base in cur_keys,
+                "recommended": pid in ("mac_firefox", "mac_vscode"),
+            })
+
+        # 3. Other installed /Applications/*.app + Activity Monitor
+        extra_paths: list[Path] = []
+        apps_dir = Path("/Applications")
+        if apps_dir.is_dir():
+            try:
+                for p in sorted(apps_dir.iterdir(), key=lambda x: x.name.lower()):
+                    if p.suffix.lower() == ".app" and p.is_dir():
+                        extra_paths.append(p)
+            except OSError:
+                pass
+        act_mon = Path("/System/Applications/Utilities/Activity Monitor.app")
+        if act_mon.exists():
+            extra_paths.append(act_mon)
+
+        for p in extra_paths:
+            base = p.name.lower()
+            if base in seen_add_bases:
+                continue
+            seen_add_bases.add(base)
+            addable.append({
+                "id": f"app:{p}",
+                "kind": "installed_app",
+                "name": p.stem,
+                "path": str(p),
+                "installed": True,
+                "in_current_dock": base in cur_keys,
+                "recommended": False,
+            })
+
+        return {
+            "supported": True,
+            "label": "Dock",
+            "os": "macos",
+            "removable_items": removable,
+            "addable_items": addable,
+            "supports_replace_defaults": False,
+        }
+
+    if OS_KEY == "linux":
+        admin_user = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        cur_favs: list[str] = []
+        if shutil.which("gsettings") and admin_user and admin_user != "root":
+            rc, out, _ = run_quick(["sudo", "-H", "-u", admin_user, "gsettings", "get", "org.gnome.shell", "favorite-apps"], timeout=5)
+            if rc == 0 and out:
+                cur_favs = re.findall(r"'([^']+)'", out)
+        default_lin = [
+            ("firefox.desktop", "Firefox", False),
+            ("thunderbird.desktop", "Thunderbird", True),
+            ("org.gnome.Nautilus.desktop", "Files", False),
+            ("org.gnome.Rhythmbox3.desktop", "Rhythmbox", True),
+            ("libreoffice-writer.desktop", "LibreOffice Writer", False),
+            ("snap-store_ubuntu-software.desktop", "Ubuntu Software (Snap)", True),
+            ("yelp.desktop", "Help", True),
+        ]
+        cur_set = set(cur_favs)
+        removable_lin: list[dict] = []
+        seen_lin: set[str] = set()
+        for did in cur_favs:
+            if did in seen_lin:
+                continue
+            seen_lin.add(did)
+            pretty = did.replace(".desktop", "").split(".")[-1].replace("-", " ").title()
+            removable_lin.append({
+                "id": did,
+                "name": pretty,
+                "path": did,
+                "in_current_dock": True,
+                "is_default": any(x[0] == did for x in default_lin),
+                "is_bloat": any(x[0] == did and x[2] for x in default_lin),
+            })
+        for did, pretty, bloat in default_lin:
+            if did in seen_lin:
+                continue
+            seen_lin.add(did)
+            removable_lin.append({
+                "id": did,
+                "name": pretty,
+                "path": did,
+                "in_current_dock": did in cur_set,
+                "is_default": True,
+                "is_bloat": bloat,
+            })
+
+        addable_lin: list[dict] = [{
+            "id": "__terminal__",
+            "kind": "terminal",
+            "name": "Terminal (Konsole / GNOME Terminal)",
+            "path": "terminal",
+            "installed": True,
+            "in_current_dock": any(t in cur_set for t in ("org.kde.konsole.desktop", "org.gnome.Terminal.desktop", "org.gnome.Console.desktop")),
+            "recommended": True,
+        }]
+        for item in catalog:
+            pid = item["id"]
+            cands = (APP_PIN_TARGETS.get(pid) or {}).get("desktop") or []
+            if not cands:
+                continue
+            addable_lin.append({
+                "id": pid,
+                "kind": "catalog",
+                "name": item["name"],
+                "path": cands[0],
+                "installed": bool(item.get("installed")),
+                "in_current_dock": any(c in cur_set for c in cands),
+                "recommended": pid in ("lin_firefox", "lin_vscode"),
+            })
+        return {
+            "supported": True,
+            "label": "Taskbar / Dock",
+            "os": "linux",
+            "removable_items": removable_lin,
+            "addable_items": addable_lin,
+            "supports_replace_defaults": False,
+        }
+
+    # Windows
+    addable_win: list[dict] = [{
+        "id": "__terminal__",
+        "kind": "terminal",
+        "name": "Windows Terminal & Command Prompt",
+        "path": "Microsoft.WindowsTerminal",
+        "installed": True,
+        "in_current_dock": Path(r"C:\Users\Default\AppData\Local\Microsoft\Windows\Shell\LayoutModification.xml").exists(),
+        "recommended": True,
+    }]
+    for item in catalog:
+        pid = item["id"]
+        cands = (APP_PIN_TARGETS.get(pid) or {}).get("win_lnk") or []
+        if not cands:
+            continue
+        addable_win.append({
+            "id": pid,
+            "kind": "catalog",
+            "name": item["name"],
+            "path": cands[0],
+            "installed": bool(item.get("installed")),
+            "in_current_dock": False,
+            "recommended": pid in ("win_firefox", "win_vscode"),
+        })
+    return {
+        "supported": True,
+        "label": "Taskbar",
+        "os": "windows",
+        "removable_items": [],
+        "addable_items": addable_win,
+        "supports_replace_defaults": True,
+    }
 
 
 def get_user_privacy_catalog() -> list[dict]:
@@ -2548,6 +2801,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                 "target": "System",
                 "mode": "Immediate",
                 "command_preview": ff_script,
+                "remove_meta": {"kind": "snap_pre_firefox"},
                 "_exec": {"type": "script", "path": ff_script},
             })
             # Avoid running Firefox twice if also checked in day_to_day
@@ -2563,6 +2817,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                 "target": "System",
                 "mode": "Immediate",
                 "command_preview": f"mkdir -p {bdir} && copy /home/*/snap -> {bdir}",
+                "remove_meta": {"kind": "snap_backup"},
                 "_exec": {"type": "lin_snap_backup", "backup_dir": bdir},
             })
 
@@ -2573,6 +2828,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             "target": "System",
             "mode": "Immediate",
             "command_preview": "snap remove (all) + apt purge -y snapd + rm -rf /snap /var/snap ~/snap + pin /etc/apt/preferences.d/nosnap.pref",
+            "remove_meta": {"kind": "snap_cleanup"},
             "_exec": {"type": "lin_snap_purge", "delete_user_data": bool(snap_opts.get("delete_user_data", True))},
         })
 
@@ -2586,11 +2842,22 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             "target": "System (All Users)",
             "mode": "Immediate",
             "command_preview": f"System-wide OS tweaks: {summary_pairs}",
+            "remove_meta": {"kind": "system_tweaks"},
             "_exec": {"type": "apply_system_tweaks", "tweaks": dict(system_tweaks)},
         })
 
-    # Build payload fields for pins & default terminal directory
-    pinned_ids = [pid for pid in (payload.get("pinned_ids") or []) if pid in APP_PIN_TARGETS]
+    # Build payload fields for Dock / Taskbar configuration & default terminal directory
+    dock_cfg = payload.get("dock_config") or {}
+    raw_pinned = list(payload.get("pinned_ids") or []) + list(dock_cfg.get("add_catalog_ids") or [])
+    pinned_ids: list[str] = []
+    for pid in raw_pinned:
+        if pid in APP_PIN_TARGETS and pid not in pinned_ids:
+            pinned_ids.append(pid)
+    dock_remove_items = [str(x).strip() for x in (dock_cfg.get("remove_items") or []) if str(x).strip()]
+    dock_add_paths = [str(x).strip() for x in (dock_cfg.get("add_paths") or []) if str(x).strip()]
+    dock_replace_defaults = bool(dock_cfg.get("replace_defaults", False))
+    dock_explicit_enabled = dock_cfg.get("enabled")
+    include_terminal_pin = bool(dock_cfg.get("add_terminal", False)) or bool(apply_system_tweaks and system_tweaks.get("pin_terminal_dock"))
     terminal_default_dir = (payload.get("terminal_default_dir") or "").strip()
 
     # 3. System Settings -> Base Dev -> IDE -> Day-to-Day (ordered cleanly)
@@ -2606,26 +2873,48 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "mode": "Immediate",
                     "command_preview": item["command_preview"],
                     "reboot_hint": item.get("reboot_hint", False),
+                    "remove_meta": {"kind": "catalog", "id": item["id"]},
                     "_exec": item["_exec"],
                 })
 
-    # 3b. Pin Selected Single Apps (+ Terminal if enabled in system tweaks) to Dock / Taskbar AFTER installs finish
-    include_terminal_pin = bool(apply_system_tweaks and system_tweaks.get("pin_terminal_dock"))
-    if pinned_ids or include_terminal_pin:
+    # 3b. Configure Dock / Taskbar (Remove unwanted items & Pin Terminal / installed / catalog apps) AFTER installs finish
+    dock_has_ops = bool(dock_remove_items or pinned_ids or dock_add_paths or include_terminal_pin or dock_replace_defaults)
+    dock_should_run = dock_has_ops and (dock_explicit_enabled is not False)
+    if dock_should_run:
         cat_names = {i["id"]: i["name"] for i in catalog_items}
-        labels = (["Terminal / CMD"] if include_terminal_pin else []) + [cat_names.get(pid, pid) for pid in pinned_ids]
+        add_labels = (
+            (["Terminal"] if include_terminal_pin else [])
+            + [cat_names.get(pid, pid) for pid in pinned_ids]
+            + [Path(p).stem for p in dock_add_paths]
+        )
+        rem_labels = [Path(r).stem if r.lower().endswith(".app") else r.replace(".desktop", "") for r in dock_remove_items]
         dock_label = "Dock" if OS_KEY == "macos" else "Taskbar"
+        title_parts = []
+        cmd_parts = []
+        if rem_labels:
+            title_parts.append(f"remove {len(rem_labels)}")
+            cmd_parts.append(f"Remove from {dock_label}: {', '.join(rem_labels)}")
+        elif dock_replace_defaults:
+            title_parts.append("replace defaults")
+            cmd_parts.append(f"Replace default {dock_label} pins")
+        if add_labels:
+            title_parts.append(f"pin {len(add_labels)}: {', '.join(add_labels[:3])}{'…' if len(add_labels) > 3 else ''}")
+            cmd_parts.append(f"Pin to {dock_label}: {', '.join(add_labels)}")
         steps.append({
             "id": "pin_apps_dock",
-            "title": f"Pin {len(labels)} App(s) to {dock_label} ({', '.join(labels[:4])}{'…' if len(labels) > 4 else ''})",
+            "title": f"Configure {dock_label} ({'; '.join(title_parts)})",
             "category": "system_settings",
             "target": "System (All Users)",
             "mode": "Immediate",
-            "command_preview": f"Pin to {dock_label}: {', '.join(labels)}",
+            "command_preview": " | ".join(cmd_parts),
+            "remove_meta": {"kind": "dock_config"},
             "_exec": {
                 "type": "pin_apps_dock",
                 "pinned_ids": pinned_ids,
                 "include_terminal": include_terminal_pin,
+                "remove_items": dock_remove_items,
+                "add_paths": dock_add_paths,
+                "replace_defaults": dock_replace_defaults,
                 "users": [{"username": u["username"], "home": u.get("home", "")} for u in users],
             },
         })
@@ -2639,6 +2928,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             "target": "System (All Users)",
             "mode": "Immediate",
             "command_preview": f"Configure interactive terminal/CMD default starting directory -> {terminal_default_dir}",
+            "remove_meta": {"kind": "terminal_default_dir"},
             "_exec": {
                 "type": "apply_terminal_default_dir",
                 "directory": terminal_default_dir,
@@ -2655,6 +2945,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
             "target": "System",
             "mode": "Immediate",
             "command_preview": "Register Firefox as default browser (OS-specific handler)",
+            "remove_meta": {"kind": "default_browser_firefox"},
             "_exec": {
                 "type": "set_default_browser_firefox",
                 "users": [{"username": u["username"], "home": u.get("home", "")} for u in users],
@@ -2681,44 +2972,85 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
 
         if OS_KEY == "windows":
             mode = "Immediate" if uinfo.get("is_current") else "First Login"
-            parts = list(tasks)
+            base_exec = {
+                "type": "win_user_tasks",
+                "username": uname,
+                "is_current": bool(uinfo.get("is_current")),
+                "profile_exists": bool(uinfo.get("profile_exists")),
+                "home": uinfo.get("home") or "",
+                "sid": uinfo.get("sid") or "",
+            }
+            for tid in tasks:
+                steps.append({
+                    "id": f"user_win_{uname}_{tid}",
+                    "title": f"User '{uname}': {tid}",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": mode,
+                    "command_preview": (
+                        f"Run Windows user task '{tid}' now for '{uname}'"
+                        if mode == "Immediate"
+                        else f"Stage Windows user task '{tid}' for '{uname}' on first login"
+                    ),
+                    "remove_meta": {"kind": "user_task", "username": uname, "task": tid},
+                    "_exec": {**base_exec, "step_tag": f"task_{tid}", "tasks": [tid]},
+                })
             if privacy_options:
-                parts.append(f"{len(privacy_options)} privacy option(s)")
+                steps.append({
+                    "id": f"user_win_{uname}_privacy",
+                    "title": f"User '{uname}': Privacy & First-Login Hardening ({len(privacy_options)} option(s))",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": mode,
+                    "command_preview": f"Apply Windows privacy & OOBE policies for {uname}: {', '.join(privacy_options)}",
+                    "remove_meta": {"kind": "user_privacy", "username": uname},
+                    "_exec": {**base_exec, "step_tag": "privacy", "privacy_options": privacy_options},
+                })
             if git_name or git_email:
-                parts.append("git identity")
+                steps.append({
+                    "id": f"user_win_{uname}_git",
+                    "title": f"User '{uname}': Configure Git Identity ({git_name or git_email})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": mode,
+                    "command_preview": f"git config --global user.name / user.email for {uname}",
+                    "remove_meta": {"kind": "user_git", "username": uname},
+                    "_exec": {**base_exec, "step_tag": "git", "git_name": git_name, "git_email": git_email},
+                })
             if avatar_path:
-                parts.append("user picture")
+                steps.append({
+                    "id": f"user_win_{uname}_avatar",
+                    "title": f"User '{uname}': Set User Picture ({Path(avatar_path).name})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": "Immediate",
+                    "command_preview": f"Set Windows AccountPictures for {uname} -> {avatar_path}",
+                    "remove_meta": {"kind": "user_avatar", "username": uname},
+                    "_exec": {**base_exec, "step_tag": "avatar", "avatar_path": avatar_path},
+                })
             if wallpaper_path:
-                parts.append("wallpaper")
+                steps.append({
+                    "id": f"user_win_{uname}_wallpaper",
+                    "title": f"User '{uname}': Set Wallpaper ({Path(wallpaper_path).name})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": mode,
+                    "command_preview": f"Stage/apply Windows wallpaper for {uname} -> {wallpaper_path}",
+                    "remove_meta": {"kind": "user_wallpaper", "username": uname},
+                    "_exec": {**base_exec, "step_tag": "wallpaper", "wallpaper_path": wallpaper_path},
+                })
             if active_overrides:
-                parts.append(f"{len(active_overrides)} tweak override(s)")
-            steps.append({
-                "id": f"user_win_{uname}",
-                "title": f"Configure User '{uname}' ({', '.join(parts)})",
-                "category": "users",
-                "target": f"User: {uname}",
-                "mode": mode,
-                "command_preview": (
-                    f"Run tasks/privacy/git/overrides/avatar/wallpaper now for active user '{uname}'"
-                    if mode == "Immediate"
-                    else f"Stage C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}.bat + OOBE/privacy policies for '{uname}'"
-                ),
-                "_exec": {
-                    "type": "win_user_tasks",
-                    "username": uname,
-                    "tasks": tasks,
-                    "privacy_options": privacy_options,
-                    "tweak_overrides": active_overrides,
-                    "avatar_path": avatar_path,
-                    "wallpaper_path": wallpaper_path,
-                    "git_name": git_name,
-                    "git_email": git_email,
-                    "is_current": bool(uinfo.get("is_current")),
-                    "profile_exists": bool(uinfo.get("profile_exists")),
-                    "home": uinfo.get("home") or "",
-                    "sid": uinfo.get("sid") or "",
-                },
-            })
+                ov_str = ", ".join(f"{k}={v}" for k, v in active_overrides.items())
+                steps.append({
+                    "id": f"user_win_{uname}_overrides",
+                    "title": f"User '{uname}': OS Tweak Overrides ({ov_str})",
+                    "category": "users",
+                    "target": f"User: {uname}",
+                    "mode": mode,
+                    "command_preview": f"Apply Windows per-user tweak overrides for {uname}: {ov_str}",
+                    "remove_meta": {"kind": "user_overrides", "username": uname},
+                    "_exec": {**base_exec, "step_tag": "overrides", "tweak_overrides": active_overrides},
+                })
         elif OS_KEY == "linux":
             home = uinfo.get("home") or f"/home/{uname}"
             for tid in tasks:
@@ -2729,6 +3061,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
+                    "remove_meta": {"kind": "user_task", "username": uname, "task": tid},
                     "_exec": {"type": "lin_user_task", "username": uname, "home": home, "task": tid},
                 })
             if privacy_options:
@@ -2739,6 +3072,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Apply Linux privacy options for {uname}: {', '.join(privacy_options)}",
+                    "remove_meta": {"kind": "user_privacy", "username": uname},
                     "_exec": {"type": "lin_user_privacy", "username": uname, "home": home, "privacy_options": privacy_options},
                 })
             if git_name or git_email:
@@ -2749,6 +3083,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} git config --global user.name / user.email",
+                    "remove_meta": {"kind": "user_git", "username": uname},
                     "_exec": {"type": "unix_user_git_identity", "username": uname, "git_name": git_name, "git_email": git_email},
                 })
             if avatar_path:
@@ -2759,6 +3094,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Set AccountsService icon & ~/.face for {uname} -> {avatar_path}",
+                    "remove_meta": {"kind": "user_avatar", "username": uname},
                     "_exec": {"type": "lin_user_avatar", "username": uname, "home": home, "avatar_path": avatar_path},
                 })
             if wallpaper_path:
@@ -2769,6 +3105,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Set KDE/GNOME wallpaper for {uname} -> {wallpaper_path}",
+                    "remove_meta": {"kind": "user_wallpaper", "username": uname},
                     "_exec": {"type": "lin_user_wallpaper", "username": uname, "home": home, "wallpaper_path": wallpaper_path},
                 })
             if active_overrides:
@@ -2780,6 +3117,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Apply per-user overrides for {uname}: {ov_str}",
+                    "remove_meta": {"kind": "user_overrides", "username": uname},
                     "_exec": {"type": "lin_user_overrides", "username": uname, "home": home, "overrides": active_overrides},
                 })
         elif OS_KEY == "macos":
@@ -2792,6 +3130,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} ({tid})",
+                    "remove_meta": {"kind": "user_task", "username": uname, "task": tid},
                     "_exec": {"type": "mac_user_task", "username": uname, "home": home, "task": tid},
                 })
             if privacy_options:
@@ -2802,6 +3141,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Apply macOS privacy options for {uname}: {', '.join(privacy_options)}",
+                    "remove_meta": {"kind": "user_privacy", "username": uname},
                     "_exec": {"type": "mac_user_privacy", "username": uname, "home": home, "privacy_options": privacy_options},
                 })
             if git_name or git_email:
@@ -2812,6 +3152,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"sudo -H -u {uname} git config --global user.name / user.email",
+                    "remove_meta": {"kind": "user_git", "username": uname},
                     "_exec": {"type": "unix_user_git_identity", "username": uname, "git_name": git_name, "git_email": git_email},
                 })
             if avatar_path:
@@ -2822,6 +3163,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Import JPEGPhoto + Picture into macOS Open Directory for {uname}",
+                    "remove_meta": {"kind": "user_avatar", "username": uname},
                     "_exec": {"type": "mac_user_avatar", "username": uname, "home": home, "avatar_path": avatar_path},
                 })
             if wallpaper_path:
@@ -2832,6 +3174,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Copy wallpaper to {home}/Pictures and set macOS desktop picture for {uname}",
+                    "remove_meta": {"kind": "user_wallpaper", "username": uname},
                     "_exec": {"type": "mac_user_wallpaper", "username": uname, "home": home, "wallpaper_path": wallpaper_path},
                 })
             if active_overrides:
@@ -2843,6 +3186,7 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "target": f"User: {uname}",
                     "mode": "Immediate",
                     "command_preview": f"Apply per-user defaults overrides for {uname}: {ov_str}",
+                    "remove_meta": {"kind": "user_overrides", "username": uname},
                     "_exec": {"type": "mac_user_overrides", "username": uname, "home": home, "overrides": active_overrides},
                 })
 
@@ -3552,11 +3896,14 @@ echo "Applied os_dark_mode=disable for {uname}"
                 lines.append(f"""
 OS_VER="$(sw_vers -productVersion 2>/dev/null || echo "26.0")"
 OS_BUILD="$(sw_vers -buildVersion 2>/dev/null || echo "25A000")"
+sudo touch "{home}/.skipbuddy"
+sudo chown "{uname}:staff" "{home}/.skipbuddy" 2>/dev/null || true
+sudo chmod 0644 "{home}/.skipbuddy" 2>/dev/null || true
 sudo python3 - "/Users/{admin_u}/Library/Preferences/com.apple.SetupAssistant.plist" "{home}/Library/Preferences/com.apple.SetupAssistant.plist" "{home}/Library/Preferences/com.apple.SetupAssistant.managed.plist" "$OS_VER" "$OS_BUILD" << 'PYEOF'
-import os, plistlib, re, sys
+import datetime, os, plistlib, re, sys
 admin_plist, user_plist, user_managed, os_ver, os_build = sys.argv[1:6]
 data = {{}}
-SAFE = re.compile(r"^(DidSee|LastSeen|LastPrelogin|Skip|MiniBuddy|GestureMovieSeen|RunNonInteractive|PreviousSystem|PreviousBuild)")
+SAFE = re.compile(r"^(DidSee|LastSeen|LastPre[Ll]ogin|LastPrivacy|Skip|GestureMovieSeen|RunNonInteractive)")
 if os.path.isfile(admin_plist):
     try:
         with open(admin_plist, "rb") as f:
@@ -3565,20 +3912,51 @@ if os.path.isfile(admin_plist):
                     data[k] = v
     except Exception:
         pass
-for k in ["DidSeeCloudSetup","DidSeeAppleAccountSetup","DidSeeAppleIDSetup","DidSeeSiriSetup","DidSeePrivacy","DidSeeAppearanceSetup","DidSeeLiquidGlassSetup","DidSeeStyleSetup","DidSeeAgeGroupSetup","DidSeeAgeAssuranceSetup","DidSeeTouchIDSetup","DidSeeScreenTime","DidSeeIntelligence","DidSeeSetupComplete","SkipCloudSetup","SkipFirstLoginOptimization","RunNonInteractive","MiniBuddyLaunchedPostMigration"]:
+for k in [
+    "DidSeeCloudSetup","DidSeeAppleAccountSetup","DidSeeAppleIDSetup","DidSeeSiriSetup","DidSeePrivacy",
+    "DidSeeAppearanceSetup","DidSeeLiquidGlassSetup","DidSeeStyleSetup","DidSeeAgeGroupSetup","DidSeeAgeAssuranceSetup",
+    "DidSeeTouchIDSetup","DidSeeScreenTime","DidSeeApplePaySetup","DidSeeAppStore","DidSeeActivationLock",
+    "DidSeeLockdownMode","DidSeeTrueTonePrivacy","DidSeeiCloudLoginForStorageServices","DidSeeSyncSetup","DidSeeSyncSetup2",
+    "DidSeeAvatarSetup","DidSeeAccessibility","DidSeeIntelligence","DidSeeUnlockWithWatch","DidSeeTermsOfAddress",
+    "DidSeeSetupComplete","DidSeeWallpaperSetup","SkipCloudSetup","SkipScreenTime","SkipAccessibility","SkipAppearance",
+    "SkipExpressLanguage","SkipPreferredLanguage","SkipSpokenLanguage","SkipKeyboards","SkipFirstLoginOptimization",
+    "SkipExpressSettingsUpdating","RunNonInteractive","DidResetSystemServices","PostMacBuddyCleanupCompleted",
+]:
     data[k] = True
+data["InitialAccountOnMac"] = False
+data["InitialAccountSetupDate"] = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+data["InitialSetupBuildVersion"] = os_build
+data["InitialSetupProductVersion"] = os_ver
+data["MiniBuddyLaunchReason"] = 0
+data["MiniBuddyLaunchedPostMigration"] = False
 data["MiniBuddyShouldLaunchToResumeSetup"] = False
 data["GestureMovieSeen"] = "none"
+data["LastPrivacyBundleVersion"] = "2"
 data["LastSeenCloudProductVersion"] = os_ver
+data["LastSeenDiagnosticsProductVersion"] = os_ver
+data["LastSeenSiriProductVersion"] = os_ver
+data["LastSeenIntelligenceProductVersion"] = os_ver
+data["LastSeenAgeRangeSelectionProductVersion"] = os_ver
+data["LastSeenGlassTintUpsellProductVersion"] = os_ver
+data["LastSeenSyncProductVersion"] = os_ver
+data["LastSeeniCloudStorageServicesProductVersion"] = os_ver
+data["LastLaunchedMiniBuddyForStorageServicesVersion"] = os_ver
+data["DidSeeNewFeaturesProductVersion"] = os_ver
 data["LastSeenBuddyBuildVersion"] = os_build
-data["LastPreloginTasksPerformedVersion"] = os_ver
-data["LastPreloginTasksPerformedBuild"] = os_build
+data["LastPreLoginTasksPerformedVersion"] = os_ver
+data["LastPreLoginTasksPerformedBuild"] = os_build
+data["PreviousSystemVersion"] = os_ver
+data["PreviousBuildVersion"] = os_build
+os.makedirs(os.path.dirname(user_plist), exist_ok=True)
 with open(user_plist, "wb") as f:
     plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
 with open(user_managed, "wb") as f:
     plistlib.dump({{"SkipCloudSetup": True, "SkipSetupItems": ["Welcome","AppleID","AppleAccount","AgeAssurance","AgeGroup","LiquidGlass","Appearance","Analytics","Privacy","ScreenTime","Siri","Intelligence","TouchID","UpdateCompleted"]}}, f, fmt=plistlib.FMT_BINARY)
 PYEOF
-echo "Marked macOS Setup Assistant & MiniBuddy skipped for {uname}"
+sudo chmod 0600 "{home}/Library/Preferences/com.apple.SetupAssistant.plist" 2>/dev/null || true
+sudo chown -R "{uname}:staff" "{home}/Library/Preferences" 2>/dev/null || true
+sudo -H -u "{uname}" defaults import com.apple.SetupAssistant "{home}/Library/Preferences/com.apple.SetupAssistant.plist" 2>/dev/null || true
+echo "Marked macOS Setup Assistant & MiniBuddy skipped (+ .skipbuddy cookie) for {uname}"
 """)
             if "mac_disable_siri" in opts:
                 lines.extend([
@@ -3656,20 +4034,159 @@ echo "User picture set for {uname} (Picture + JPEGPhoto): $DEST"
 set -e
 sudo createhomedir -c -u "{uname}" >/dev/null 2>&1 || true
 PDIR="{home}/Pictures"
-sudo mkdir -p "$PDIR" "{home}/Library/LaunchAgents"
+WP_STORE="{home}/Library/Application Support/com.apple.wallpaper/Store"
+sudo mkdir -p "$PDIR" "$WP_STORE" "{home}/Library/LaunchAgents"
 EXT="${{CROSSOS_WP##*.}}"
-DEST="$PDIR/crossos_wallpaper.$EXT"
+HASH="$(shasum -a 256 "$CROSSOS_WP" 2>/dev/null | awk '{{print substr($1,1,8)}}')"
+[ -z "$HASH" ] && HASH="custom"
+sudo rm -f "$PDIR"/crossos_wallpaper* 2>/dev/null || true
+DEST="$PDIR/crossos_wallpaper_$HASH.$EXT"
 sudo cp -f "$CROSSOS_WP" "$DEST"
-sudo chown "{uname}:staff" "$DEST" 2>/dev/null || sudo chown "{uname}" "$DEST"
+sudo chown "{uname}:staff" "$PDIR" "$DEST" 2>/dev/null || sudo chown "{uname}" "$DEST"
 sudo chmod 0644 "$DEST"
-if ! sudo -H -u "{uname}" osascript -e "tell application \\"System Events\\" to tell every desktop to set picture to POSIX file \\"$DEST\\"" 2>/dev/null; then
-    # User is not logged into an active GUI session yet; stage a one-shot LaunchAgent for next login
+
+# Layer 1: Write macOS Sonoma / Sequoia / Tahoe native Wallpaper Store Index.plist directly
+# (applies immediately on first login AND after WallpaperAgent reload, with zero TCC prompts)
+IDX_PLIST="$WP_STORE/Index.plist"
+sudo python3 - "$IDX_PLIST" "$DEST" << 'PYEOF'
+import datetime, os, plistlib, sys
+from pathlib import Path
+
+idx_path, img_path = sys.argv[1:3]
+img_url = Path(img_path).resolve().as_uri()
+now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+cfg_bytes = plistlib.dumps({{"type": "imageFile", "url": {{"relative": img_url}}}}, fmt=plistlib.FMT_BINARY)
+
+def make_desktop():
+    return {{
+        "Content": {{
+            "Choices": [
+                {{
+                    "Configuration": cfg_bytes,
+                    "Files": [],
+                    "Provider": "com.apple.wallpaper.choice.image",
+                }}
+            ],
+            "EncodedOptionValues": "$null",
+            "Shuffle": "$null",
+        }},
+        "LastSet": now,
+        "LastUse": now,
+    }}
+
+def make_idle():
+    return {{
+        "Content": {{
+            "Choices": [
+                {{
+                    "Configuration": b"",
+                    "Files": [],
+                    "Provider": "default",
+                }}
+            ],
+            "EncodedOptionValues": "$null",
+            "Shuffle": "$null",
+        }},
+        "LastSet": now,
+        "LastUse": now,
+    }}
+
+def update_node(node):
+    if not isinstance(node, dict):
+        return {{"Desktop": make_desktop(), "Idle": make_idle(), "Type": "individual"}}
+    node["Type"] = "individual"
+    node["Desktop"] = make_desktop()
+    if "Idle" not in node:
+        node["Idle"] = make_idle()
+    return node
+
+data = {{}}
+if os.path.isfile(idx_path):
+    try:
+        with open(idx_path, "rb") as f:
+            loaded = plistlib.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {{}}
+
+data["AllSpacesAndDisplays"] = update_node(data.get("AllSpacesAndDisplays"))
+data["SystemDefault"] = update_node(data.get("SystemDefault"))
+
+displays = data.get("Displays")
+if isinstance(displays, dict):
+    for dk in list(displays.keys()):
+        displays[dk] = update_node(displays.get(dk))
+else:
+    data["Displays"] = {{}}
+
+spaces = data.get("Spaces")
+if isinstance(spaces, dict):
+    for sk, sv in list(spaces.items()):
+        if isinstance(sv, dict):
+            if "Default" in sv:
+                sv["Default"] = update_node(sv.get("Default"))
+            if isinstance(sv.get("Displays"), dict):
+                for dk in list(sv["Displays"].keys()):
+                    sv["Displays"][dk] = update_node(sv["Displays"].get(dk))
+else:
+    data["Spaces"] = {{}}
+
+os.makedirs(os.path.dirname(idx_path), exist_ok=True)
+with open(idx_path, "wb") as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+PYEOF
+
+sudo chown -R "{uname}:staff" "{home}/Library/Application Support/com.apple.wallpaper" 2>/dev/null || true
+sudo chmod 0644 "$IDX_PLIST" 2>/dev/null || true
+
+# Layer 2: If the user is currently logged into a GUI session, apply live via AppKit (JXA, zero TCC) + reload WallpaperAgent.
+# Otherwise stage a one-shot zero-TCC AppKit LaunchAgent so all newly initialized displays/spaces also pick it up on first login.
+CONSOLE_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
+if [ "$CONSOLE_USER" = "{uname}" ] || pgrep -u "{uname}" WallpaperAgent >/dev/null 2>&1; then
+    JXA_WP='function run(argv) {{ ObjC.import("AppKit"); var ws = $.NSWorkspace.sharedWorkspace; var screens = $.NSScreen.screens; var url = $.NSURL.fileURLWithPath(argv[0]); var err = Ref(); for (var i = 0; i < screens.count; i++) {{ ws.setDesktopImageURLForScreenOptionsError(url, screens.objectAtIndex(i), $.NSDictionary.dictionary, err); }} }}'
+    sudo killall -u "{uname}" WallpaperAgent 2>/dev/null || true
+    sleep 1
+    if [ "$(id -un)" = "{uname}" ]; then
+        osascript -l JavaScript -e "$JXA_WP" -- "$DEST" 2>/dev/null || true
+    else
+        TARGET_UID="$(id -u "{uname}" 2>/dev/null || true)"
+        if [ -n "$TARGET_UID" ]; then
+            sudo launchctl asuser "$TARGET_UID" sudo -H -u "{uname}" osascript -l JavaScript -e "$JXA_WP" -- "$DEST" 2>/dev/null || true
+        fi
+    fi
+    sudo rm -f "{home}/Library/LaunchAgents/com.crossos.setwallpaper.plist" "{home}/Library/Application Support/crossos_apply_wallpaper.sh" 2>/dev/null || true
+    echo "Wallpaper saved and applied immediately via Wallpaper Store + AppKit for {uname}: $DEST"
+else
     HELPER="{home}/Library/Application Support/crossos_apply_wallpaper.sh"
     sudo mkdir -p "{home}/Library/Application Support"
     sudo tee "$HELPER" >/dev/null << 'WPEOF'
 #!/bin/bash
-sleep 2
-osascript -e "tell application \\"System Events\\" to tell every desktop to set picture to POSIX file \\"$1\\"" 2>/dev/null || true
+IMG="$1"
+[ -f "$IMG" ] || exit 0
+for _ in 1 2 3 4 5 6; do
+    if osascript -l JavaScript - "$IMG" << 'JXAEOF' 2>/dev/null
+function run(argv) {{
+  ObjC.import("AppKit");
+  var screens = $.NSScreen.screens;
+  if (!screens || screens.count === 0) {{ $.exit(2); }}
+  var ws = $.NSWorkspace.sharedWorkspace;
+  var url = $.NSURL.fileURLWithPath(argv[0]);
+  var err = Ref();
+  var allOk = true;
+  for (var i = 0; i < screens.count; i++) {{
+    var ok = ws.setDesktopImageURLForScreenOptionsError(url, screens.objectAtIndex(i), $.NSDictionary.dictionary, err);
+    if (!ok) allOk = false;
+  }}
+  if (!allOk) {{ $.exit(1); }}
+}}
+JXAEOF
+    then
+        rm -f "$HOME/Library/LaunchAgents/com.crossos.setwallpaper.plist" "$0"
+        exit 0
+    fi
+    sleep 2
+done
 rm -f "$HOME/Library/LaunchAgents/com.crossos.setwallpaper.plist" "$0"
 WPEOF
     sudo chmod 0755 "$HELPER"
@@ -3684,9 +4201,7 @@ WPEOF
 </dict></plist>
 PLEOF
     sudo chown -R "{uname}:staff" "{home}/Library/Application Support" "{home}/Library/LaunchAgents" 2>/dev/null || true
-    echo "Wallpaper saved and staged via LaunchAgent for {uname}'s next login: $DEST"
-else
-    echo "Wallpaper saved and applied immediately for {uname}: $DEST"
+    echo "Wallpaper written to Wallpaper Store Index.plist + staged via zero-TCC AppKit LaunchAgent for {uname}'s next login: $DEST"
 fi
 """
             return self._run_subprocess(["bash", "-c", cmd], sid, env={"CROSSOS_WP": wpath})
@@ -3747,9 +4262,12 @@ fi
         return 1
 
     def _execute_pin_apps_dock(self, spec: dict, sid: str) -> int:
-        """Pin selected single apps (and optionally Terminal/CMD) to Dock (macOS) or Taskbar (Windows/Linux)."""
+        """Configure Dock (macOS) or Taskbar (Windows/Linux): remove unwanted items and pin selected apps (+ Terminal)."""
         pinned_ids = spec.get("pinned_ids") or []
         include_terminal = bool(spec.get("include_terminal", False))
+        remove_items = [str(x).strip() for x in (spec.get("remove_items") or []) if str(x).strip()]
+        add_paths = [str(x).strip() for x in (spec.get("add_paths") or []) if str(x).strip()]
+        replace_defaults = bool(spec.get("replace_defaults", False))
         target_users = spec.get("users") or []
 
         if OS_KEY == "macos":
@@ -3760,41 +4278,192 @@ fi
                 app_p = (APP_PIN_TARGETS.get(pid) or {}).get("mac_app")
                 if app_p and app_p not in apps:
                     apps.append(app_p)
-            if not apps:
+            for extra_p in add_paths:
+                if extra_p and extra_p not in apps:
+                    apps.append(extra_p)
+            if not apps and not remove_items:
                 return 0
-            usernames = [u["username"] for u in target_users if u.get("username")]
-            if not usernames:
-                usernames = [os.environ.get("SUDO_USER") or os.environ.get("USER") or ""]
-            apps_json = json.dumps(apps)
-            users_json = json.dumps([u for u in usernames if u])
+            user_specs = [
+                {"username": u["username"], "home": u.get("home") or f"/Users/{u['username']}"}
+                for u in target_users
+                if u.get("username")
+            ]
+            if not user_specs:
+                curr_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+                if curr_u:
+                    user_specs = [{"username": curr_u, "home": f"/Users/{curr_u}"}]
             py_dock = r"""
-import json, os, subprocess, sys
-apps = json.loads(os.environ["CROSSOS_PIN_APPS"])
+import json, os, plistlib, shutil, subprocess, sys, tempfile, urllib.parse
+from pathlib import Path
+
+add_apps = json.loads(os.environ["CROSSOS_PIN_APPS"])
+rem_raw = json.loads(os.environ["CROSSOS_REM_APPS"])
 users = json.loads(os.environ["CROSSOS_PIN_USERS"])
 curr = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
-for uname in users:
-    prefix = [] if uname == curr else ["sudo", "-A", "-H", "-u", uname]
-    cur_out = subprocess.run(prefix + ["defaults", "read", "com.apple.dock", "persistent-apps"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
-    changed = False
-    for app_path in apps:
-        if not os.path.exists(app_path):
-            print(f"Skipping missing app bundle: {app_path}")
+default_dock_path = Path("/System/Library/CoreServices/Dock.app/Contents/Resources/default.plist")
+
+def norm_path(raw: str) -> str:
+    s = (raw or "").strip()
+    if s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlparse(s).path)
+    return s.rstrip("/")
+
+def norm_keys(raw: str) -> set[str]:
+    p = norm_path(raw)
+    base = os.path.basename(p).lower()
+    stem = base[:-4] if base.endswith(".app") else base
+    out = set()
+    if p:
+        out.add(p.lower())
+    if base:
+        out.add(base)
+    if stem:
+        out.add(stem)
+    return out
+
+rem_keys = set()
+for r in rem_raw:
+    rem_keys |= norm_keys(r)
+
+def tile_keys(entry: dict) -> set[str]:
+    td = entry.get("tile-data") if isinstance(entry, dict) else None
+    if not isinstance(td, dict):
+        return set()
+    fd = td.get("file-data") or {}
+    keys = norm_keys(fd.get("_CFURLString") or "")
+    lbl = (td.get("file-label") or "").strip().lower()
+    if lbl:
+        keys.add(lbl)
+        keys.add(lbl + ".app")
+    return keys
+
+for uinfo in users:
+    uname = uinfo["username"]
+    home = uinfo.get("home") or f"/Users/{uname}"
+    is_curr = (uname == curr and os.geteuid() != 0)
+    plist_path = Path(home) / "Library" / "Preferences" / "com.apple.dock.plist"
+
+    if not is_curr:
+        subprocess.run(["sudo", "createhomedir", "-c", "-u", uname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["sudo", "mkdir", "-p", str(plist_path.parent)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    dock_data = None
+    seeded = False
+    # Read existing Dock plist (via sudo cat for other users since Library/Preferences is 0700)
+    if is_curr:
+        if plist_path.is_file():
+            try:
+                dock_data = plistlib.loads(plist_path.read_bytes())
+            except Exception:
+                dock_data = None
+    else:
+        p_read = subprocess.run(["sudo", "cat", str(plist_path)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if p_read.returncode == 0 and p_read.stdout:
+            try:
+                dock_data = plistlib.loads(p_read.stdout)
+            except Exception:
+                dock_data = None
+
+    if not isinstance(dock_data, dict) or "persistent-apps" not in dock_data:
+        # New user (never logged in yet): seed from macOS default.plist so Downloads & version are preserved
+        if default_dock_path.is_file():
+            try:
+                dock_data = plistlib.loads(default_dock_path.read_bytes())
+                seeded = True
+            except Exception:
+                dock_data = {"version": 1, "persistent-apps": [], "persistent-others": []}
+        else:
+            dock_data = {"version": 1, "persistent-apps": [], "persistent-others": []}
+            seeded = True
+
+    cur_apps = list(dock_data.get("persistent-apps") or [])
+    new_apps = []
+    removed_names = []
+    for entry in cur_apps:
+        tk = tile_keys(entry)
+        if rem_keys and (tk & rem_keys):
+            td = entry.get("tile-data") or {}
+            nm = (td.get("file-label") or "").strip() or os.path.basename(norm_path((td.get("file-data") or {}).get("_CFURLString") or ""))
+            removed_names.append(nm or "item")
             continue
-        if app_path in cur_out or os.path.basename(app_path) in cur_out:
+        new_apps.append(entry)
+
+    existing_keys = set()
+    for entry in new_apps:
+        existing_keys |= tile_keys(entry)
+
+    added_names = []
+    for app_path in add_apps:
+        if not os.path.exists(app_path):
+            print(f"Skipping missing app bundle for {uname}: {app_path}")
+            continue
+        ak = norm_keys(app_path)
+        if ak & existing_keys:
             print(f"Already in Dock for {uname}: {os.path.basename(app_path)}")
             continue
-        entry = f"<dict><key>tile-data</key><dict><key>file-data</key><dict><key>_CFURLString</key><string>{app_path}</string><key>_CFURLStringType</key><integer>0</integer></dict></dict></dict>"
-        r = subprocess.run(prefix + ["defaults", "write", "com.apple.dock", "persistent-apps", "-array-add", entry])
-        if r.returncode == 0:
-            print(f"Pinned to Dock for {uname}: {os.path.basename(app_path)}")
-            changed = True
-    if changed and uname == curr:
-        subprocess.run(["killall", "Dock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        new_apps.append({
+            "tile-data": {
+                "file-data": {
+                    "_CFURLString": app_path,
+                    "_CFURLStringType": 0,
+                }
+            },
+            "tile-type": "file-tile",
+        })
+        existing_keys |= ak
+        added_names.append(os.path.basename(app_path))
+
+    changed = bool(removed_names or added_names or seeded)
+    if not changed:
+        print(f"Dock already matches configuration for {uname}.")
+        continue
+
+    dock_data["persistent-apps"] = new_apps
+    if "version" not in dock_data:
+        dock_data["version"] = 1
+
+    with tempfile.NamedTemporaryFile(prefix="crossos_dock_", suffix=".plist", delete=False) as tf:
+        tmp_path = tf.name
+        plistlib.dump(dock_data, tf, fmt=plistlib.FMT_BINARY)
+    os.chmod(tmp_path, 0o644)
+    try:
+        if is_curr:
+            r = subprocess.run(["defaults", "import", "com.apple.dock", tmp_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r.returncode != 0:
+                shutil.copy2(tmp_path, plist_path)
+            subprocess.run(["killall", "cfprefsd"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["killall", "Dock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            r = subprocess.run(["sudo", "-H", "-u", uname, "defaults", "import", "com.apple.dock", tmp_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r.returncode != 0:
+                subprocess.run(["sudo", "cp", "-f", tmp_path, str(plist_path)], check=False)
+            subprocess.run(["sudo", "chown", f"{uname}:staff", str(plist_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["sudo", "chmod", "0600", str(plist_path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["sudo", "killall", "-u", uname, "cfprefsd"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if subprocess.run(["pgrep", "-u", uname, "Dock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+                subprocess.run(["sudo", "killall", "-u", uname, "Dock"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        summary = []
+        if removed_names:
+            summary.append(f"removed {len(removed_names)} ({', '.join(removed_names)})")
+        if added_names:
+            summary.append(f"pinned {len(added_names)} ({', '.join(added_names)})")
+        if seeded and not summary:
+            summary.append("seeded default Dock")
+        print(f"Updated Dock for {uname}: {'; '.join(summary)}")
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
 """
             return self._run_subprocess(
                 [sys.executable, "-c", py_dock],
                 sid,
-                env={"CROSSOS_PIN_APPS": apps_json, "CROSSOS_PIN_USERS": users_json},
+                env={
+                    "CROSSOS_PIN_APPS": json.dumps(apps),
+                    "CROSSOS_REM_APPS": json.dumps(remove_items),
+                    "CROSSOS_PIN_USERS": json.dumps(user_specs),
+                },
             )
 
         if OS_KEY == "linux":
@@ -3814,37 +4483,40 @@ for uname in users:
                         picked = c
                         break
                 resolved.append(picked or cands[0])
-            if not resolved:
+            if not resolved and not remove_items:
                 return 0
             usernames = [u["username"] for u in target_users if u.get("username")]
             cmd = r"""
 import json, os, re, shutil, subprocess
 from pathlib import Path
 ids = json.loads(os.environ["CROSSOS_PIN_DESKTOP"])
+rem_ids = set(json.loads(os.environ["CROSSOS_REM_DESKTOP"]))
 users = json.loads(os.environ["CROSSOS_PIN_USERS"])
-# 1. GNOME favorite-apps (dconf local.d + existing users)
+# 1. GNOME favorite-apps
 if shutil.which("gsettings") or Path("/usr/share/gnome-shell").exists():
     for u in users:
         p = subprocess.run(["sudo", "-H", "-u", u, "dbus-launch", "gsettings", "get", "org.gnome.shell", "favorite-apps"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         cur = re.findall(r"'([^']+)'", p.stdout) if p.returncode == 0 else []
-        merged = list(cur)
+        merged = [x for x in cur if x not in rem_ids]
         for did in ids:
             if did not in merged:
                 merged.append(did)
         arr = "[" + ", ".join(f"'{x}'" for x in merged) + "]"
         subprocess.run(["sudo", "-H", "-u", u, "dbus-launch", "gsettings", "set", "org.gnome.shell", "favorite-apps", arr], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"Updated GNOME dock favorites for {u}: {', '.join(ids)}")
+        print(f"Updated GNOME dock favorites for {u}: removed {len(rem_ids)}, pinned {len(ids)}")
 # 2. KDE Plasma Task Manager launchers
 qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
 if qdbus:
     add_list = json.dumps([f"applications:{x}" for x in ids])
+    rem_list = json.dumps([f"applications:{x}" for x in rem_ids])
     js = f'''
 var toAdd = {add_list};
+var toRem = {rem_list};
 panels().forEach(function(p) {{
   p.widgets().forEach(function(w) {{
     if (w.type.indexOf("taskmanager") !== -1) {{
       w.currentConfigGroup = ["General"];
-      var cur = String(w.readConfig("launchers", "")).split(",").filter(function(s){{return s.length>0;}});
+      var cur = String(w.readConfig("launchers", "")).split(",").filter(function(s){{return s.length>0 && toRem.indexOf(s) === -1;}});
       toAdd.forEach(function(item){{ if (cur.indexOf(item) === -1) cur.push(item); }});
       w.writeConfig("launchers", cur.join(","));
     }}
@@ -3854,12 +4526,16 @@ panels().forEach(function(p) {{
     curr = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
     if curr and curr != "root":
         subprocess.run(["sudo", "-H", "-u", curr, qdbus, "org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.evaluateScript", js], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(f"Updated KDE Plasma taskbar launchers for {curr}: {', '.join(ids)}")
+        print(f"Updated KDE Plasma taskbar launchers for {curr}: removed {len(rem_ids)}, pinned {len(ids)}")
 """
             return self._run_subprocess(
                 [sys.executable, "-c", cmd],
                 sid,
-                env={"CROSSOS_PIN_DESKTOP": json.dumps(resolved), "CROSSOS_PIN_USERS": json.dumps(usernames)},
+                env={
+                    "CROSSOS_PIN_DESKTOP": json.dumps(resolved),
+                    "CROSSOS_REM_DESKTOP": json.dumps(remove_items),
+                    "CROSSOS_PIN_USERS": json.dumps(usernames),
+                },
             )
 
         if OS_KEY == "windows":
@@ -3874,8 +4550,9 @@ panels().forEach(function(p) {{
                 chosen = next((c for c in cands if os.path.exists(c)), cands[0] if cands else "")
                 if chosen:
                     pin_nodes.append(f'        <taskbar:DesktopApp DesktopApplicationLinkPath="{chosen}"/>')
-            if not pin_nodes:
+            if not pin_nodes and not replace_defaults:
                 return 0
+            layout_attr = ' PinListPlacement="Replace"' if (replace_defaults or remove_items) else ""
             xml_content = (
                 '<?xml version="1.0" encoding="utf-8"?>\r\n'
                 '<LayoutModificationTemplate\r\n'
@@ -3885,10 +4562,10 @@ panels().forEach(function(p) {{
                 '    xmlns:taskbar="http://schemas.microsoft.com/Start/2014/TaskbarLayout"\r\n'
                 '    Version="1">\r\n'
                 '  <CustomTaskbarLayoutCollection>\r\n'
-                '    <defaultlayout:TaskbarLayout>\r\n'
+                f'    <defaultlayout:TaskbarLayout{layout_attr}>\r\n'
                 '      <taskbar:TaskbarPinList>\r\n'
-                + "\r\n".join(pin_nodes) + "\r\n"
-                '      </taskbar:TaskbarPinList>\r\n'
+                + ("\r\n".join(pin_nodes) + "\r\n" if pin_nodes else "")
+                + '      </taskbar:TaskbarPinList>\r\n'
                 '    </defaultlayout:TaskbarLayout>\r\n'
                 '  </CustomTaskbarLayoutCollection>\r\n'
                 '</LayoutModificationTemplate>\r\n'
@@ -3897,7 +4574,7 @@ panels().forEach(function(p) {{
             shell_dir.mkdir(parents=True, exist_ok=True)
             xml_path = shell_dir / "LayoutModification.xml"
             xml_path.write_text(xml_content, encoding="utf-8")
-            self.log(f"Wrote Windows 11 Default User taskbar pin layout ({len(pin_nodes)} pin(s)) to {xml_path}", sid)
+            self.log(f"Wrote Windows 11 Default User taskbar pin layout ({len(pin_nodes)} pin(s), replace={bool(layout_attr)}) to {xml_path}", sid)
             return 0
         return 0
 
@@ -4489,9 +5166,13 @@ Write-Host "User picture registered for $uname ($sid) in $dir"
                 self._run_subprocess(["cmd", "/c", " & ".join(mach_cmds)], sid)
 
         if avatar_path and os.path.isfile(avatar_path):
-            self._execute_win_user_avatar(uname, spec.get("sid") or "", avatar_path, sid)
+            av_rc = self._execute_win_user_avatar(uname, spec.get("sid") or "", avatar_path, sid)
+            if not tasks and not privacy_options and not tweak_overrides and not wallpaper_path and not (spec.get("git_name") or "").strip() and not (spec.get("git_email") or "").strip():
+                return av_rc
         elif avatar_path:
             self.log(f"Warning: User picture file not found: {avatar_path}", sid)
+            if not tasks and not privacy_options and not tweak_overrides and not wallpaper_path and not (spec.get("git_name") or "").strip() and not (spec.get("git_email") or "").strip():
+                return 1
 
         # Stage reusable scripts & wallpapers in C:\ProgramData\crossos_setup so standard users can read/execute them
         stage_dir = Path(r"C:\ProgramData\crossos_setup")
@@ -4554,13 +5235,30 @@ Write-Host "User picture registered for $uname ($sid) in $dir"
         if "user_dev_install" in tasks:
             lines.append(r'if exist "C:\ProgramData\crossos_setup\user_dev_install.bat" call "C:\ProgramData\crossos_setup\user_dev_install.bat"')
 
-        user_bat = tasks_dir / f"{uname}.bat"
-        user_bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
-        self._run_subprocess(["icacls", str(user_bat), "/grant", "*S-1-5-32-545:(RX)"], sid)
-
-        if is_current:
-            self.log(f"Running per-user script immediately for current user '{uname}'...", sid)
-            return self._run_subprocess(["cmd", "/c", str(user_bat)], sid)
+        step_tag = re.sub(r"[^A-Za-z0-9_-]", "_", str(spec.get("step_tag") or "").strip())
+        if step_tag:
+            step_bat = tasks_dir / f"{uname}__{step_tag}.bat"
+            step_bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+            self._run_subprocess(["icacls", str(step_bat), "/grant", "*S-1-5-32-545:(RX)"], sid)
+            if is_current:
+                self.log(f"Running per-user step '{step_tag}' immediately for current user '{uname}'...", sid)
+                return self._run_subprocess(["cmd", "/c", str(step_bat)], sid)
+            # Modular dispatcher so multiple individual per-user steps all run on first login without clobbering each other
+            dispatch_lines = [
+                "@echo off",
+                "echo Running CrossOS per-user tasks for %USERNAME%...",
+                f'for %%F in ("C:\\ProgramData\\crossos_setup\\user_tasks\\{uname}__*.bat") do call "%%~fF"',
+            ]
+            user_bat = tasks_dir / f"{uname}.bat"
+            user_bat.write_text("\r\n".join(dispatch_lines) + "\r\n", encoding="utf-8")
+            self._run_subprocess(["icacls", str(user_bat), "/grant", "*S-1-5-32-545:(RX)"], sid)
+        else:
+            user_bat = tasks_dir / f"{uname}.bat"
+            user_bat.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+            self._run_subprocess(["icacls", str(user_bat), "/grant", "*S-1-5-32-545:(RX)"], sid)
+            if is_current:
+                self.log(f"Running per-user script immediately for current user '{uname}'...", sid)
+                return self._run_subprocess(["cmd", "/c", str(user_bat)], sid)
 
         # For other users: stage a generic dispatcher in Default\NTUSER.DAT (for brand-new profiles)
         # AND directly in the user's own hive if their profile already exists!
@@ -4750,6 +5448,7 @@ class CrossOSState:
         self.user_tasks: list[dict] = []
         self.user_privacy_options: list[dict] = []
         self.os_tweaks: list[dict] = []
+        self.dock_state: dict = {}
         self.update_info: dict = {"checked": False, "available": False, "local_sha": get_local_commit_sha()[:7], "remote_sha": "", "remote_message": "", "error": ""}
         self._scan_lock = threading.Lock()
         self.rescan()
@@ -4772,6 +5471,7 @@ class CrossOSState:
             self.user_tasks = get_user_tasks_catalog(self.sys_info)
             self.user_privacy_options = get_user_privacy_catalog()
             self.os_tweaks = get_os_tweaks_catalog(self.sys_info, scanner)
+            self.dock_state = inspect_dock_state(self.catalog)
             return self.public_snapshot()
 
     def public_snapshot(self) -> dict:
@@ -4783,6 +5483,7 @@ class CrossOSState:
             "user_tasks": self.user_tasks,
             "user_privacy_options": self.user_privacy_options,
             "os_tweaks": self.os_tweaks,
+            "dock_state": self.dock_state,
             "job": self.runner.get_state(),
             "saved_logs": list_saved_logs(),
             "logs_dir": str(LOGS_DIR),
@@ -5035,10 +5736,91 @@ def make_handler(state: CrossOSState):
                 self._send_json({"ok": True})
                 return
 
-            if route == "/api/macos/sudo-auth":
-                ok, msg = MAC_SUDO.set_password(body.get("password", ""), verify=True)
-                state.sys_info["macos_sudo_cached"] = MAC_SUDO.is_cached()
-                self._send_json({"ok": ok, "message": msg, "macos_sudo_cached": MAC_SUDO.is_cached()}, status=200 if ok else 400)
+            if route in ("/api/admin/unlock", "/api/macos/sudo-auth"):
+                pw = body.get("password", "")
+                if OS_KEY == "macos":
+                    ok, msg = MAC_SUDO.set_password(pw, verify=True)
+                    state.sys_info["macos_sudo_cached"] = MAC_SUDO.is_cached()
+                    state.sys_info["needs_gui_admin_unlock"] = not MAC_SUDO.is_cached()
+                    if ok:
+                        try:
+                            scanner = InstalledScanner()
+                            state.os_tweaks = get_os_tweaks_catalog(state.sys_info, scanner)
+                        except Exception:
+                            pass
+                    self._send_json(
+                        {
+                            "ok": ok,
+                            "message": msg,
+                            "macos_sudo_cached": MAC_SUDO.is_cached(),
+                            "needs_gui_admin_unlock": state.sys_info["needs_gui_admin_unlock"],
+                            "restarting": False,
+                            "os_tweaks": state.os_tweaks,
+                        },
+                        status=200 if ok else 400,
+                    )
+                    return
+
+                if OS_KEY == "linux":
+                    if os.geteuid() == 0:
+                        state.sys_info["needs_gui_admin_unlock"] = False
+                        self._send_json({"ok": True, "message": "Already running with root privileges.", "needs_gui_admin_unlock": False, "restarting": False})
+                        return
+                    if not pw:
+                        self._send_json({"ok": False, "error": "Password cannot be empty."}, status=400)
+                        return
+                    try:
+                        p = subprocess.run(
+                            ["sudo", "-S", "-v"],
+                            input=pw + "\n",
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            timeout=15,
+                        )
+                        if p.returncode != 0:
+                            self._send_json({"ok": False, "error": "Incorrect Linux sudo password."}, status=400)
+                            return
+                    except Exception as exc:
+                        self._send_json({"ok": False, "error": f"Failed to verify sudo password: {exc}"}, status=400)
+                        return
+
+                    # Password verified! Transparently re-launch this server as root on the exact same port & token
+                    self._send_json({
+                        "ok": True,
+                        "message": "Linux admin privileges unlocked — elevating Control Center...",
+                        "needs_gui_admin_unlock": False,
+                        "restarting": True,
+                    })
+
+                    def _elevate_linux_later(password_str: str):
+                        time.sleep(0.35)
+                        try:
+                            if state.server is not None:
+                                state.server.shutdown()
+                                state.server.server_close()
+                        except Exception:
+                            pass
+                        preserve = "DISPLAY,WAYLAND_DISPLAY,XAUTHORITY,DBUS_SESSION_BUS_ADDRESS,XDG_CURRENT_DESKTOP,DESKTOP_SESSION,XDG_RUNTIME_DIR"
+                        cmd = [
+                            "sudo", "-S", f"--preserve-env={preserve}",
+                            sys.executable, str(Path(__file__).resolve()),
+                            "--no-browser", "--port", str(state.port), "--token", state.token,
+                        ]
+                        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, cwd=str(REPO_ROOT))
+                        if proc.stdin is not None:
+                            try:
+                                proc.stdin.write((password_str + "\n").encode("utf-8"))
+                                proc.stdin.flush()
+                                proc.stdin.close()
+                            except Exception:
+                                pass
+                        os._exit(0)
+
+                    threading.Thread(target=_elevate_linux_later, args=(pw,), daemon=True).start()
+                    return
+
+                self._send_json({"ok": True, "message": "Already elevated.", "needs_gui_admin_unlock": False, "restarting": False})
                 return
 
             if route == "/api/app/create-desktop-icon":
@@ -5065,6 +5847,10 @@ def make_handler(state: CrossOSState):
                 def _restart_later():
                     time.sleep(0.7)
                     cmd = [sys.executable, str(Path(__file__).resolve()), "--no-browser", "--port", str(state.port), "--token", state.token]
+                    if OS_KEY == "macos" and MAC_SUDO.is_cached():
+                        pf = MAC_SUDO.export_to_temp_file()
+                        if pf:
+                            cmd.extend(["--mac-askpass-file", pf])
                     try:
                         if state.server is not None:
                             state.server.shutdown()
@@ -5194,7 +5980,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="CrossOS Setup Central Web App")
     parser.add_argument("--port", type=int, default=0, help="Port to bind on 127.0.0.1 (0 = auto)")
     parser.add_argument("--token", type=str, default="", help="Optional session token (used during self-update restart)")
-    parser.add_argument("--no-browser", action="store_true", help="Do not auto-open the web browser")
+    parser.add_argument("--no-browser", "--cli", dest="no_browser", action="store_true", help="Headless / CLI mode (do not auto-open the web browser)")
     parser.add_argument("--mac-askpass-file", type=str, default="", help="Internal one-time 0600 file for macOS SUDO_ASKPASS")
     args = parser.parse_args()
 

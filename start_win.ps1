@@ -1,4 +1,4 @@
-# CrossOS Setup — Fresh-OS Bootstrapper & Launcher for Windows 11
+﻿# CrossOS Setup — Fresh-OS Bootstrapper & Launcher for Windows 11
 # Copy-paste into Windows PowerShell on a fresh Windows system:
 #   irm https://raw.githubusercontent.com/loscrossos/crossos_setup/main/start_win.ps1 | iex
 
@@ -9,12 +9,15 @@ $RepoUrl   = "https://github.com/loscrossos/crossos_setup"
 $ZipUrl    = "https://github.com/loscrossos/crossos_setup/archive/refs/heads/main.zip"
 $TargetDir = "C:\shared\crossos_setup"
 
-# 1. Auto-elevate via UAC if not already Administrator
+# 1. Auto-elevate via UAC if not already Administrator (forwards any CLI arguments like --cli / --no-browser / --port)
+$ForwardedArgs = $args
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "CrossOS Setup: Requesting Administrator privileges..." -ForegroundColor Cyan
+    $argTail = ($ForwardedArgs | ForEach-Object { '"' + ($_ -replace '"', '\"') + '"' }) -join ' '
     if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
-        Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`""
+        $argList = "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`"" + ($(if ($argTail) { " $argTail" } else { "" }))
+        Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
     } else {
         Start-Process powershell.exe -Verb RunAs -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"irm '$RawUrl' | iex`""
     }
@@ -92,4 +95,4 @@ if (-not $PythonExe) {
 
 Write-Host "CrossOS Setup: Launching Control Center..." -ForegroundColor Green
 Set-Location $AppRoot
-& $PythonExe (Join-Path $AppRoot "crossos_app.py")
+& $PythonExe (Join-Path $AppRoot "crossos_app.py") @ForwardedArgs
