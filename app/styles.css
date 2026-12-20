@@ -286,6 +286,11 @@ html, body {
   width: 210px;
 }
 
+/* Masked secret inputs — never trigger browser or extension "Save password?" popups */
+input.secret-input {
+  -webkit-text-security: disc;
+}
+
 /* Developer Terminal Default Folder Card */
 .dev-terminal-card {
   margin-bottom: 20px;

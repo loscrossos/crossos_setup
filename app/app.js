@@ -7,6 +7,86 @@
     sessionStorage.setItem("crossos_token", TOKEN);
   }
 
+  // Masked secret inputs (type="text" + -webkit-text-security / Firefox JS mask)
+  // prevents Chrome, Safari, Edge, Firefox & password-manager extensions from ever offering to save OS passwords.
+  const NATIVE_TEXT_SECURITY = Boolean(
+    typeof window !== "undefined" && window.CSS && CSS.supports && CSS.supports("-webkit-text-security", "disc")
+  );
+
+  const getSecretValue = (el) => {
+    if (!el) return "";
+    return NATIVE_TEXT_SECURITY ? (el.value || "") : (el._secretVal ?? "");
+  };
+
+  const clearSecretValue = (el) => {
+    if (!el) return;
+    el.value = "";
+    el._secretVal = "";
+  };
+
+  const initSecretInputs = (root = document) => {
+    root.querySelectorAll("input.secret-input").forEach((el) => {
+      if (el._secretInit) return;
+      el._secretInit = true;
+      el._secretVal = "";
+      el.addEventListener("copy", (e) => e.preventDefault());
+      el.addEventListener("cut", (e) => e.preventDefault());
+      if (NATIVE_TEXT_SECURITY) return;
+
+      const applyEdit = (start, end, inserted) => {
+        const cur = el._secretVal || "";
+        const s = Math.max(0, Math.min(start, cur.length));
+        const e = Math.max(s, Math.min(end, cur.length));
+        el._secretVal = cur.slice(0, s) + inserted + cur.slice(e);
+        el.value = "•".repeat(el._secretVal.length);
+        const pos = s + inserted.length;
+        try { el.setSelectionRange(pos, pos); } catch {}
+      };
+
+      el.addEventListener("paste", (e) => {
+        e.preventDefault();
+        const text = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+        applyEdit(el.selectionStart ?? el._secretVal.length, el.selectionEnd ?? el._secretVal.length, text);
+      });
+
+      el.addEventListener("beforeinput", (e) => {
+        const s = el.selectionStart ?? el._secretVal.length;
+        const end = el.selectionEnd ?? el._secretVal.length;
+        if (e.inputType === "insertText" || e.inputType === "insertReplacementText") {
+          e.preventDefault();
+          applyEdit(s, end, e.data || "");
+        } else if (e.inputType === "deleteContentBackward") {
+          e.preventDefault();
+          if (s !== end) applyEdit(s, end, "");
+          else if (s > 0) applyEdit(s - 1, s, "");
+        } else if (e.inputType === "deleteContentForward") {
+          e.preventDefault();
+          if (s !== end) applyEdit(s, end, "");
+          else if (s < el._secretVal.length) applyEdit(s, s + 1, "");
+        } else if (e.inputType === "deleteContent" || e.inputType === "deleteByCut" || e.inputType === "deleteByDrag") {
+          e.preventDefault();
+          applyEdit(s, end, "");
+        } else if (e.inputType === "insertFromPaste") {
+          e.preventDefault();
+        }
+      });
+
+      el.addEventListener("input", () => {
+        const shown = el.value || "";
+        if (shown === "•".repeat(el._secretVal.length)) return;
+        const nonBullets = shown.replace(/•/g, "");
+        if (shown.length === 0) {
+          el._secretVal = "";
+        } else if (nonBullets.length) {
+          el._secretVal += nonBullets;
+        } else if (shown.length < el._secretVal.length) {
+          el._secretVal = el._secretVal.slice(0, shown.length);
+        }
+        el.value = "•".repeat(el._secretVal.length);
+      });
+    });
+  };
+
   const CATEGORY_META = [
     { key: "system_settings", title: "System & OS Settings", icon: "⚙" },
     { key: "base_dev", title: "Base Developer Tools", icon: "🛠" },
@@ -1342,7 +1422,7 @@
                 </div>
               </div>
               <div class="imported-user-actions">
-                <input type="password" placeholder="Password for ${esc(bp.username)}" data-imp-pass="${idx}" />
+                <input type="text" class="secret-input" placeholder="Password for ${esc(bp.username)}" data-imp-pass="${idx}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
                 <button type="button" class="btn btn-primary btn-sm" data-imp-create="${idx}" ${isAdminLocked() ? 'disabled title="Unlock admin privileges at the top first"' : ""}>${isAdminLocked() ? "🔒 Unlock Admin" : "Create &amp; Restore"}</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-imp-dismiss="${idx}">Dismiss</button>
               </div>
@@ -1351,12 +1431,14 @@
         .join("")}
     `;
 
+    initSecretInputs(sec);
+
     sec.querySelectorAll("[data-imp-create]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const idx = Number(btn.dataset.impCreate);
         const bp = appState.importedMissingUsers[idx];
         const passInput = sec.querySelector(`[data-imp-pass="${idx}"]`);
-        const password = passInput?.value || "";
+        const password = getSecretValue(passInput);
         if (!password) {
           toast(`Please enter a password for "${bp.username}"`, "err");
           return;
@@ -1529,8 +1611,8 @@
                </div>`
             : drawer === "password"
             ? `<div class="user-inline-drawer">
-                 <input type="password" data-pw1-input="${esc(u.username)}" placeholder="New password" />
-                 <input type="password" data-pw2-input="${esc(u.username)}" placeholder="Confirm password" />
+                 <input type="text" class="secret-input" data-pw1-input="${esc(u.username)}" placeholder="New password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+                 <input type="text" class="secret-input" data-pw2-input="${esc(u.username)}" placeholder="Confirm password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
                  <button type="button" class="btn btn-primary btn-sm" data-pw-save="${esc(u.username)}">Set Password</button>
                  <button type="button" class="btn btn-ghost btn-sm" data-drawer-close="${esc(u.username)}">Cancel</button>
                </div>`
@@ -1722,11 +1804,13 @@
       });
     });
 
+    initSecretInputs(container);
+
     container.querySelectorAll("[data-pw-save]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const u = btn.dataset.pwSave;
-        const p1 = container.querySelector(`[data-pw1-input="${CSS.escape(u)}"]`)?.value || "";
-        const p2 = container.querySelector(`[data-pw2-input="${CSS.escape(u)}"]`)?.value || "";
+        const p1 = getSecretValue(container.querySelector(`[data-pw1-input="${CSS.escape(u)}"]`));
+        const p2 = getSecretValue(container.querySelector(`[data-pw2-input="${CSS.escape(u)}"]`));
         if (!p1) {
           toast("Password cannot be empty", "err");
           return;
@@ -2855,16 +2939,22 @@
       renderProfileDiffBanner();
     });
 
-    $("macosAuthForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const pw = $("macosAdminPass").value;
+    const submitAdminUnlock = async () => {
+      const passEl = $("macosAdminPass");
+      const pw = getSecretValue(passEl);
+      if (!pw) {
+        toast("Please enter your administrator password", "err");
+        passEl?.focus();
+        return;
+      }
       const btn = $("btnMacosAuth");
+      if (btn.disabled) return;
       const osLabel = appState.data?.system?.os === "macos" ? "macOS" : "Linux";
       btn.disabled = true;
       btn.textContent = "Verifying…";
       try {
         const res = await api("/api/admin/unlock", "POST", { password: pw });
-        $("macosAdminPass").value = "";
+        clearSecretValue(passEl);
         if (res.restarting) {
           btn.textContent = "Elevating…";
           // Wait briefly for Linux server to re-launch elevated on the exact same port & token
@@ -2911,6 +3001,13 @@
       } finally {
         btn.disabled = false;
         btn.textContent = "Unlock Admin";
+      }
+    };
+    $("btnMacosAuth").addEventListener("click", submitAdminUnlock);
+    $("macosAdminPass").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitAdminUnlock();
       }
     });
 
@@ -3073,15 +3170,28 @@
       }
     });
 
-    // Create User Form
-    $("createUserForm").addEventListener("submit", async (e) => {
-      e.preventDefault();
+    // Create User Action (no <form> submit so browsers never offer to save OS account passwords)
+    const submitCreateUser = async () => {
       const uname = $("newUsername").value.trim();
       const displayName = $("newDisplayName").value.trim();
-      const pass = $("newPassword").value;
-      const conf = $("newPasswordConfirm").value;
+      const passEl = $("newPassword");
+      const confEl = $("newPasswordConfirm");
+      const pass = getSecretValue(passEl);
+      const conf = getSecretValue(confEl);
       const msgEl = $("createUserMsg");
 
+      if (!uname) {
+        msgEl.className = "form-msg err";
+        msgEl.textContent = "Please enter a username.";
+        $("newUsername").focus();
+        return;
+      }
+      if (!pass) {
+        msgEl.className = "form-msg err";
+        msgEl.textContent = "Please enter a password.";
+        passEl?.focus();
+        return;
+      }
       if (pass !== conf) {
         msgEl.className = "form-msg err";
         msgEl.textContent = "Passwords do not match.";
@@ -3089,6 +3199,7 @@
       }
 
       const btn = $("btnCreateUser");
+      if (btn.disabled) return;
       btn.disabled = true;
       btn.textContent = "Creating…";
       msgEl.className = "form-msg hidden";
@@ -3123,8 +3234,8 @@
         saveProfileNow();
         $("newUsername").value = "";
         $("newDisplayName").value = "";
-        $("newPassword").value = "";
-        $("newPasswordConfirm").value = "";
+        clearSecretValue(passEl);
+        clearSecretValue(confEl);
         msgEl.className = "form-msg ok";
         msgEl.textContent = `User "${uname}" created immediately. Configure its tasks/tweaks below, then run Step 3 to apply them.`;
         toast(`Created user "${uname}"`);
@@ -3138,7 +3249,18 @@
         btn.disabled = false;
         btn.textContent = "+ Create User Now";
       }
+    };
+    $("btnCreateUser").addEventListener("click", submitCreateUser);
+    ["newUsername", "newDisplayName", "newPassword", "newPasswordConfirm"].forEach((id) => {
+      $(id)?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitCreateUser();
+        }
+      });
     });
+
+    initSecretInputs(document);
   };
 
   // --- Boot ---

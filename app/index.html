@@ -88,10 +88,10 @@
         <strong id="adminAuthTitle">🔐 Enter Admin Password Once</strong>
         <div class="muted" id="adminAuthDesc">Enter your administrator password once here (held in memory only) for software installs, user management, wallpaper/Dock, and system tweaks.</div>
       </div>
-      <form id="macosAuthForm" class="macos-auth-form" autocomplete="off">
-        <input type="password" id="macosAdminPass" placeholder="Admin password" required />
-        <button type="submit" class="btn btn-primary btn-sm" id="btnMacosAuth">Unlock Admin</button>
-      </form>
+      <div id="macosAuthForm" class="macos-auth-form" role="group" aria-label="Admin Password Unlock">
+        <input type="text" id="macosAdminPass" class="secret-input" placeholder="Admin password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+        <button type="button" class="btn btn-primary btn-sm" id="btnMacosAuth">Unlock Admin</button>
+      </div>
     </section>
 
     <!-- 3-Step Guided Stepper -->
@@ -178,27 +178,27 @@
                 <span class="pill pill-accent hidden" id="winDebloatPill">Auto-Debloats Account</span>
               </div>
             </div>
-            <form id="createUserForm" class="create-user-form" autocomplete="off">
+            <div id="createUserForm" class="create-user-form" role="group" aria-label="Create Local User">
               <div class="field">
                 <label for="newUsername">Username</label>
-                <input type="text" id="newUsername" placeholder="e.g. devuser" required />
+                <input type="text" id="newUsername" placeholder="e.g. devuser" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
               </div>
               <div class="field">
                 <label for="newDisplayName">Shown Name (optional)</label>
-                <input type="text" id="newDisplayName" placeholder="e.g. Alex Developer" />
+                <input type="text" id="newDisplayName" placeholder="e.g. Alex Developer" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
               </div>
               <div class="field">
                 <label for="newPassword">Password</label>
-                <input type="password" id="newPassword" placeholder="Enter password" required />
+                <input type="text" id="newPassword" class="secret-input" placeholder="Enter password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
               </div>
               <div class="field">
                 <label for="newPasswordConfirm">Confirm Password</label>
-                <input type="password" id="newPasswordConfirm" placeholder="Repeat password" required />
+                <input type="text" id="newPasswordConfirm" class="secret-input" placeholder="Repeat password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
               </div>
               <div class="field field-submit">
-                <button type="submit" class="btn btn-primary" id="btnCreateUser">+ Create User Now</button>
+                <button type="button" class="btn btn-primary" id="btnCreateUser">+ Create User Now</button>
               </div>
-            </form>
+            </div>
             <div class="form-msg hidden" id="createUserMsg"></div>
           </div>
 
