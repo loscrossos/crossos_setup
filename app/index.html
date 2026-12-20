@@ -262,6 +262,14 @@
           <button class="btn btn-ghost btn-sm" id="btnPostRescan">Re-Scan &amp; Verify Now</button>
         </div>
 
+        <div class="admin-lock-banner hidden" id="planAdminLockBanner">
+          <div>
+            <strong>🔒 Admin Password Required</strong>
+            <div class="muted" id="planAdminLockText">Some queued jobs require administrator privileges. Enter your admin password at the top before starting.</div>
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" id="btnJumpToAdminUnlock">🔐 Unlock Admin ↑</button>
+        </div>
+
         <div class="plan-list" id="planList"></div>
 
         <!-- Live Terminal Drawer -->

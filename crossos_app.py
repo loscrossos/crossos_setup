@@ -510,6 +510,7 @@ def run_quick(cmd, timeout: int = 12, env=None) -> tuple[int, str, str]:
     """Run a short detection command safely without raising."""
     try:
         kwargs = {
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
@@ -2689,6 +2690,30 @@ def browse_wallpaper_dir(dir_str: str) -> dict:
     return {"cwd": str(target), "parent": parent, "roots": roots, "dirs": dirs[:120], "images": images[:120]}
 
 
+def needs_gui_admin_unlock_now() -> bool:
+    """Return True if admin privileges are not yet unlocked/elevated for the current OS."""
+    if OS_KEY == "macos":
+        return os.geteuid() != 0 and not MAC_SUDO.is_cached()
+    if OS_KEY == "linux":
+        return os.geteuid() != 0
+    return not is_admin()
+
+
+def step_needs_admin(step: dict) -> bool:
+    """Return True if executing this plan step requires admin/sudo privileges."""
+    if OS_KEY in ("linux", "windows"):
+        return True
+    spec = step.get("_exec") or {}
+    stype = spec.get("type") or ""
+    if stype == "brew_formula":
+        return False
+    if stype in ("pin_apps_dock", "apply_terminal_default_dir"):
+        curr = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        users = spec.get("users") or []
+        return any(u.get("username") and u.get("username") != curr for u in users)
+    return True
+
+
 def build_upgrade_all_plan() -> list[dict]:
     """Build a 1-click plan to upgrade all currently installed apps on the current OS."""
     if OS_KEY == "windows":
@@ -2713,13 +2738,14 @@ def build_upgrade_all_plan() -> list[dict]:
             "_exec": {"type": "bash", "command": "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get upgrade -y && apt-get autoremove -y"},
         }]
     brew = get_brew_exe()
-    return [
+    mac_steps = [
         {
             "id": "upgrade_all_mac_update",
             "title": "Update Homebrew Index",
             "category": "maintenance",
             "target": "System",
             "mode": "Immediate",
+            "needs_admin": False,
             "command_preview": f"{brew} update",
             "_exec": {"type": "bash", "command": f'"{brew}" update'},
         },
@@ -2729,10 +2755,12 @@ def build_upgrade_all_plan() -> list[dict]:
             "category": "maintenance",
             "target": "System",
             "mode": "Immediate",
+            "needs_admin": True,
             "command_preview": f"{brew} upgrade",
             "_exec": {"type": "bash", "command": f'"{brew}" upgrade'},
         },
     ]
+    return mac_steps
 
 
 # ---------------------------------------------------------------------------
@@ -3190,6 +3218,8 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "_exec": {"type": "mac_user_overrides", "username": uname, "home": home, "overrides": active_overrides},
                 })
 
+    for s in steps:
+        s["needs_admin"] = step_needs_admin(s)
     return steps
 
 
@@ -3415,19 +3445,21 @@ class JobRunner:
             run_env["HOMEBREW_NO_ENV_HINTS"] = "1"
             run_env["NONINTERACTIVE"] = "1"
             run_env["HOMEBREW_FORCE_BREWED_CURL"] = "1"
-            askpass = MAC_SUDO.get_askpass_path()
-            if askpass:
-                run_env["SUDO_ASKPASS"] = askpass
-                shim_dir = MAC_SUDO.get_sudo_shim_dir()
-                if shim_dir and shim_dir not in run_env.get("PATH", ""):
-                    run_env["PATH"] = f"{shim_dir}:{run_env.get('PATH', '')}"
-                # Ensure direct `sudo ...` invocations in subcommands use -A when SUDO_ASKPASS is set
-                if isinstance(cmd, list) and cmd and cmd[0] == "sudo" and not any(f in cmd for f in ("-A", "-S", "-n")):
-                    cmd = ["/usr/bin/sudo", "-A"] + cmd[1:]
+            if MAC_SUDO.is_cached():
+                askpass = MAC_SUDO.get_askpass_path()
+                if askpass:
+                    run_env["SUDO_ASKPASS"] = askpass
+                    shim_dir = MAC_SUDO.get_sudo_shim_dir()
+                    if shim_dir and shim_dir not in run_env.get("PATH", ""):
+                        run_env["PATH"] = f"{shim_dir}:{run_env.get('PATH', '')}"
+                    # Ensure direct `sudo ...` invocations in subcommands use -A when SUDO_ASKPASS is set
+                    if isinstance(cmd, list) and cmd and cmd[0] == "sudo" and not any(f in cmd for f in ("-A", "-S", "-n")):
+                        cmd = ["/usr/bin/sudo", "-A"] + cmd[1:]
         elif OS_KEY == "linux":
             run_env["DEBIAN_FRONTEND"] = "noninteractive"
 
         kwargs = {
+            "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.STDOUT,
             "text": True,
@@ -5695,10 +5727,25 @@ def make_handler(state: CrossOSState):
                 self._send_json({"steps": public_steps})
                 return
 
+            def _block_if_admin_locked(action_label: str = "This action") -> bool:
+                if needs_gui_admin_unlock_now():
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "needs_admin_unlock": True,
+                            "error": f"{action_label} requires administrator privileges — enter your admin password in the unlock bar at the top first.",
+                        },
+                        status=403,
+                    )
+                    return True
+                return False
+
             if route == "/api/run":
                 steps = build_execution_plan(body, state.catalog, state.users)
                 if not steps:
                     self._send_json({"error": "No steps selected."}, status=400)
+                    return
+                if any(s.get("needs_admin") for s in steps) and _block_if_admin_locked("Starting admin jobs"):
                     return
                 ok, msg = state.runner.start_plan(
                     steps,
@@ -5710,6 +5757,14 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/retry-failed":
+                with state.runner._lock:
+                    failed_needs_admin = any(
+                        s.get("needs_admin", True)
+                        for s in state.runner.steps
+                        if s.get("status") in ("failed", "cancelled")
+                    )
+                if failed_needs_admin and _block_if_admin_locked("Retrying admin jobs"):
+                    return
                 ok, msg = state.runner.retry_failed(
                     sys_info=state.sys_info,
                     post_action=body.get("post_action"),
@@ -5867,6 +5922,8 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/users/create":
+                if _block_if_admin_locked("Creating a user"):
+                    return
                 ok, msg = create_user_now(
                     body.get("username", ""),
                     body.get("password", ""),
@@ -5877,17 +5934,23 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/users/set-display-name":
+                if _block_if_admin_locked("Renaming a user"):
+                    return
                 ok, msg = set_user_display_name(body.get("username", ""), body.get("display_name", ""))
                 state.users = list_local_users()
                 self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
                 return
 
             if route == "/api/users/set-password":
+                if _block_if_admin_locked("Changing a password"):
+                    return
                 ok, msg = set_user_password(body.get("username", ""), body.get("password", ""))
                 self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
                 return
 
             if route == "/api/users/set-wallpaper":
+                if _block_if_admin_locked("Setting wallpaper"):
+                    return
                 ok, msg = apply_wallpaper_immediately(
                     body.get("username", ""),
                     body.get("wallpaper_path", ""),
@@ -5897,6 +5960,8 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/users/set-avatar":
+                if _block_if_admin_locked("Setting user picture"):
+                    return
                 ok, msg = apply_avatar_immediately(
                     body.get("username", ""),
                     body.get("avatar_path", ""),
@@ -5908,6 +5973,8 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/users/apply-privacy":
+                if _block_if_admin_locked("Applying privacy settings"):
+                    return
                 ok, msg = apply_user_privacy_immediately(
                     body.get("username", ""),
                     body.get("privacy_options") or [],
@@ -5917,6 +5984,8 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/upgrade-all":
+                if _block_if_admin_locked("Upgrading all apps"):
+                    return
                 steps = build_upgrade_all_plan()
                 ok, msg = state.runner.start_plan(
                     steps,
@@ -5928,17 +5997,25 @@ def make_handler(state: CrossOSState):
                 return
 
             if route == "/api/users/set-role":
+                if _block_if_admin_locked("Changing user role"):
+                    return
                 ok, msg = set_user_role(body.get("username", ""), bool(body.get("is_admin")), state.users)
                 state.users = list_local_users()
                 self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
                 return
 
             if route == "/api/users/ssh-key/generate":
-                ok, res = generate_user_ssh_key(body.get("username", ""), body.get("email", ""), state.users)
+                target_u = (body.get("username") or "").strip()
+                curr_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+                if target_u and target_u != curr_u and _block_if_admin_locked("Generating SSH key for another user"):
+                    return
+                ok, res = generate_user_ssh_key(target_u, body.get("email", ""), state.users)
                 self._send_json(res, status=200 if ok else 400)
                 return
 
             if route == "/api/users/delete":
+                if _block_if_admin_locked("Deleting a user"):
+                    return
                 ok, msg = delete_user_now(body.get("username", ""))
                 state.users = list_local_users()
                 self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)

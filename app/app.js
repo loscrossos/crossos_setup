@@ -244,6 +244,25 @@
     appState.importedMissingUsers = (appState.importedMissingUsers || []).filter((bp) => !validNames.has(bp.username));
   };
 
+  const isAdminLocked = () => {
+    const sys = appState.data?.system;
+    if (!sys) return false;
+    if (typeof sys.needs_gui_admin_unlock === "boolean") return sys.needs_gui_admin_unlock;
+    return (sys.os === "macos" && !sys.macos_sudo_cached) || (sys.os === "linux" && !sys.is_admin);
+  };
+
+  const focusAdminUnlock = () => {
+    const banner = $("macosAuthBanner");
+    const inp = $("macosAdminPass");
+    if (banner) {
+      banner.scrollIntoView({ behavior: "smooth", block: "center" });
+      banner.classList.remove("pulse-focus");
+      void banner.offsetWidth;
+      banner.classList.add("pulse-focus");
+    }
+    if (inp) setTimeout(() => inp.focus(), 220);
+  };
+
   // --- Renderers ---
   const renderSystemHeader = () => {
     const sys = appState.data.system;
@@ -285,10 +304,7 @@
 
     // Show unified GUI admin unlock bar on macOS & Linux when not yet unlocked/elevated
     const macAuth = $("macosAuthBanner");
-    const needsUnlock =
-      typeof sys.needs_gui_admin_unlock === "boolean"
-        ? sys.needs_gui_admin_unlock
-        : (sys.os === "macos" && !sys.macos_sudo_cached) || (sys.os === "linux" && !sys.is_admin);
+    const needsUnlock = isAdminLocked();
     if (needsUnlock) {
       const osLabel = sys.os === "macos" ? "macOS" : "Linux";
       if ($("adminAuthTitle")) $("adminAuthTitle").textContent = `🔐 Enter ${osLabel} Admin Password Once`;
@@ -302,6 +318,21 @@
       macAuth.classList.remove("hidden");
     } else {
       macAuth.classList.add("hidden");
+    }
+
+    // Lock immediate admin controls in topbar & Step 2 create-user form until unlocked
+    const upgBtn = $("btnUpgradeApps");
+    if (upgBtn) {
+      upgBtn.disabled = needsUnlock;
+      upgBtn.title = needsUnlock
+        ? "Unlock admin privileges at the top first to upgrade apps"
+        : "Upgrade all currently installed apps (winget / brew / apt)";
+    }
+    const createBtn = $("btnCreateUser");
+    if (createBtn) {
+      createBtn.disabled = needsUnlock;
+      createBtn.textContent = needsUnlock ? "🔒 Unlock Admin to Create" : "+ Create User Now";
+      createBtn.title = needsUnlock ? "Enter your admin password at the top first" : "Create standard user account now";
     }
 
     // Admin Desktop shortcut button
@@ -953,7 +984,7 @@
               </div>
               <div class="imported-user-actions">
                 <input type="password" placeholder="Password for ${esc(bp.username)}" data-imp-pass="${idx}" />
-                <button type="button" class="btn btn-primary btn-sm" data-imp-create="${idx}">Create &amp; Restore</button>
+                <button type="button" class="btn btn-primary btn-sm" data-imp-create="${idx}" ${isAdminLocked() ? 'disabled title="Unlock admin privileges at the top first"' : ""}>${isAdminLocked() ? "🔒 Unlock Admin" : "Create &amp; Restore"}</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-imp-dismiss="${idx}">Dismiss</button>
               </div>
             </div>`;
@@ -1148,14 +1179,16 @@
                <button type="button" class="btn btn-ghost btn-sm" data-check-ssh="${esc(u.username)}">Check / Generate Key</button>
              </div>`;
 
+        const adminLocked = isAdminLocked();
+        const lockAttr = adminLocked ? 'disabled title="Enter your admin password at the top first"' : "";
         const bodyHtml = isExpanded
           ? `
             <div class="user-card-body">
               <div class="user-card-actions" style="margin-bottom:4px;">
-                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="rename" data-drawer-user="${esc(u.username)}">Name</button>
-                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="password" data-drawer-user="${esc(u.username)}">Password</button>
-                <button type="button" class="btn btn-ghost btn-sm" data-toggle-role="${esc(u.username)}" data-target-admin="${u.is_admin ? "0" : "1"}" ${u.protected ? "disabled title='Cannot change role of protected/active admin'" : ""}>${u.is_admin ? "Make Standard" : "Make Admin"}</button>
-                <button type="button" class="btn btn-danger btn-sm" data-delete-user="${esc(u.username)}" ${u.protected ? "disabled title='Protected or active admin account'" : ""}>Delete</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="rename" data-drawer-user="${esc(u.username)}" ${lockAttr}>Name</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-drawer-open="password" data-drawer-user="${esc(u.username)}" ${lockAttr}>Password</button>
+                <button type="button" class="btn btn-ghost btn-sm" data-toggle-role="${esc(u.username)}" data-target-admin="${u.is_admin ? "0" : "1"}" ${u.protected ? "disabled title='Cannot change role of protected/active admin'" : lockAttr}>${u.is_admin ? "Make Standard" : "Make Admin"}</button>
+                <button type="button" class="btn btn-danger btn-sm" data-delete-user="${esc(u.username)}" ${u.protected ? "disabled title='Protected or active admin account'" : lockAttr}>Delete</button>
               </div>
 
               ${drawerHtml}
@@ -1166,7 +1199,7 @@
                   ${avThumbHtml}
                   <input type="text" class="wallpaper-input" data-avatar-user="${esc(u.username)}" placeholder="${esc(avPlaceholder)}" value="${esc(cfg.avatar_path || "")}" />
                   <button type="button" class="btn btn-ghost btn-sm" data-browse-av="${esc(u.username)}">Browse…</button>
-                  <button type="button" class="btn btn-ghost btn-sm" data-apply-av="${esc(u.username)}" title="Apply user picture immediately">Apply</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-apply-av="${esc(u.username)}" ${adminLocked ? 'disabled title="Enter your admin password at the top first (or queue for Step 3)"' : 'title="Apply user picture immediately"'}>${adminLocked ? "🔒 Apply" : "Apply"}</button>
                 </div>
               </div>
 
@@ -1176,7 +1209,7 @@
                   ${wpThumbHtml}
                   <input type="text" class="wallpaper-input" data-wallpaper-user="${esc(u.username)}" placeholder="${esc(wpPlaceholder)}" value="${esc(cfg.wallpaper_path || "")}" />
                   <button type="button" class="btn btn-ghost btn-sm" data-browse-wp="${esc(u.username)}">Browse…</button>
-                  <button type="button" class="btn btn-ghost btn-sm" data-apply-wp="${esc(u.username)}" title="Apply wallpaper immediately for this user">Apply</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-apply-wp="${esc(u.username)}" ${adminLocked ? 'disabled title="Enter your admin password at the top first (or queue for Step 3)"' : 'title="Apply wallpaper immediately for this user"'}>${adminLocked ? "🔒 Apply" : "Apply"}</button>
                 </div>
               </div>
 
@@ -1196,7 +1229,7 @@
                            <span class="muted" style="font-size:12px;">Skip first-login wizards &amp; disable tracking options:</span>
                            <div class="privacy-toolbar-btns">
                              <button type="button" class="btn btn-ghost btn-sm" data-priv-all="${esc(u.username)}">Disable All</button>
-                             <button type="button" class="btn btn-primary btn-sm" data-priv-apply="${esc(u.username)}" title="Apply checked privacy options immediately for this user">Apply Now</button>
+                             <button type="button" class="btn btn-primary btn-sm" data-priv-apply="${esc(u.username)}" ${adminLocked ? 'disabled title="Enter your admin password at the top first (or queue for Step 3)"' : 'title="Apply checked privacy options immediately for this user"'}>${adminLocked ? "🔒 Apply Now" : "Apply Now"}</button>
                            </div>
                          </div>
                          <div class="user-tasks-list" style="margin-top:0;">${privacyHtml}</div>
@@ -1700,7 +1733,26 @@
     const list = showJobView ? appState.job.steps : appState.planSteps;
     const isLive = showJobView;
 
-    $("btnStartRun").disabled = running || appState.planSteps.length === 0;
+    const adminLocked = isAdminLocked();
+    const adminStepsInPlan = appState.planSteps.filter((s) => s.needs_admin !== false).length;
+    const lockedForPlan = !running && !showJobView && adminLocked && adminStepsInPlan > 0;
+
+    const startBtn = $("btnStartRun");
+    startBtn.disabled = running || appState.planSteps.length === 0 || lockedForPlan;
+    startBtn.textContent = lockedForPlan ? "🔒 Unlock Admin to Start" : "Start Setup";
+    startBtn.title = lockedForPlan
+      ? `${adminStepsInPlan} queued job(s) need administrator privileges — enter your admin password at the top first`
+      : "Start executing queued jobs";
+
+    const lockBanner = $("planAdminLockBanner");
+    if (lockBanner) {
+      lockBanner.classList.toggle("hidden", !lockedForPlan);
+      if (lockedForPlan && $("planAdminLockText")) {
+        $("planAdminLockText").textContent =
+          `${adminStepsInPlan} queued job${adminStepsInPlan === 1 ? "" : "s"} require administrator privileges. Enter your admin password in the unlock bar at the top before starting (or remove admin jobs below).`;
+      }
+    }
+
     $("btnCancelRun").classList.toggle("hidden", !running);
     $("btnDownloadLog").classList.toggle("hidden", appState.logs.length === 0);
 
@@ -1714,8 +1766,12 @@
       }
     }
 
-    const failedCount = (appState.job.steps || []).filter((s) => s.status === "failed" || s.status === "cancelled").length;
-    $("btnRetryFailed").classList.toggle("hidden", running || !showJobView || failedCount === 0);
+    const failedSteps = (appState.job.steps || []).filter((s) => s.status === "failed" || s.status === "cancelled");
+    const failedCount = failedSteps.length;
+    const retryBtn = $("btnRetryFailed");
+    retryBtn.classList.toggle("hidden", running || !showJobView || failedCount === 0);
+    const failedNeedsAdmin = failedSteps.some((s) => s.needs_admin !== false);
+    retryBtn.disabled = adminLocked && failedNeedsAdmin;
 
     $("consoleDot").classList.toggle("live", running);
 
@@ -1762,6 +1818,7 @@
                 <strong>${idx + 1}. ${esc(s.title)}</strong>
               </div>
               <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                ${!isLive && adminLocked && s.needs_admin !== false ? `<span class="pill pill-amber" title="Requires admin password unlock">🔒 Admin</span>` : ""}
                 <span class="pill pill-muted">${esc(s.target || "System")}</span>
                 <span class="pill ${s.mode === "First Login" ? "pill-amber" : "pill-accent"}">${esc(s.mode || "Immediate")}</span>
                 ${dur ? `<span class="pill pill-muted">${dur}</span>` : ""}
@@ -2328,6 +2385,8 @@
       }
     });
 
+    $("btnJumpToAdminUnlock")?.addEventListener("click", focusAdminUnlock);
+
     document.querySelectorAll(".chip-preset").forEach((btn) => {
       btn.addEventListener("click", () => applyPreset(btn.dataset.preset));
     });
@@ -2391,9 +2450,9 @@
           }
           if (Array.isArray(res.os_tweaks) && appState.data) {
             appState.data.os_tweaks = res.os_tweaks;
-            renderSystemTweaks();
           }
-          renderSystemHeader();
+          renderAll();
+          renderPlanAndJob();
           toast(`${osLabel} admin privileges unlocked for this session!`);
           setImmediateStatus("ok", `${osLabel} admin privileges unlocked for this session`);
         }

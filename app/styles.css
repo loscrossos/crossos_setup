@@ -1837,6 +1837,29 @@ html, body {
   border-color: var(--red);
 }
 
+.admin-lock-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 13px 16px;
+  margin-bottom: 12px;
+  border-radius: var(--radius);
+  background: var(--amber-soft);
+  border: 1px solid color-mix(in srgb, var(--amber) 55%, var(--border));
+}
+
+@keyframes authPulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 65%, transparent); }
+  50% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 30%, transparent); }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.macos-auth-banner.pulse-focus {
+  animation: authPulse 0.9s ease 2;
+}
+
 /* Toast */
 .toast-container {
   position: fixed;
