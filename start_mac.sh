@@ -65,7 +65,7 @@ for arg in "$@"; do
     esac
 done
 
-ASKPASS_ARGS=()
+PASS_FILE=""
 if [ "$CLI_AUTH_MODE" -eq 1 ] && [ -t 0 ]; then
     echo "CrossOS Setup (CLI/Headless): Enter your macOS admin password once for unattended installs:"
     for _attempt in 1 2 3; do
@@ -82,7 +82,6 @@ if [ "$CLI_AUTH_MODE" -eq 1 ] && [ -t 0 ]; then
             printf '%s' "$ADMIN_PASS" > "$PASS_FILE"
             chmod 600 "$PASS_FILE"
             unset ADMIN_PASS
-            ASKPASS_ARGS=(--mac-askpass-file "$PASS_FILE")
             echo "Admin authentication cached for unattended installs."
             break
         else
@@ -93,4 +92,8 @@ if [ "$CLI_AUTH_MODE" -eq 1 ] && [ -t 0 ]; then
 fi
 
 echo "CrossOS Setup: Launching Control Center..."
-exec python3 "$APP_ROOT/crossos_app.py" "${ASKPASS_ARGS[@]}" "$@"
+if [ -n "$PASS_FILE" ]; then
+    exec python3 "$APP_ROOT/crossos_app.py" --mac-askpass-file "$PASS_FILE" "$@"
+else
+    exec python3 "$APP_ROOT/crossos_app.py" "$@"
+fi
