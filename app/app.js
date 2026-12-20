@@ -139,6 +139,7 @@
     immediateFeedback: null, // { kind: "ok" | "err", text: string }
     lastQueueCount: null,
     viewingFinishedRun: false,
+    profileName: "Default Profile",
     cartIds: new Set(), // step IDs queued in the Shopping Cart (distinct from saved desired profile!)
     profileDiff: null, // live diff between saved profile and actual machine state
     diffBannerDismissed: false,
@@ -257,6 +258,7 @@
     }
     return {
       crossos_profile_version: 4,
+      name: (appState.profileName || "Default Profile").trim() || "Default Profile",
       os: appState.data?.system?.os,
       selected_ids: Array.from(appState.selectedIds),
       pinned_ids: Array.from(appState.pinnedIds),
@@ -316,7 +318,7 @@
         pruneCartAgainstDiff(res.profile_diff);
       }
       if (pill) {
-        pill.textContent = "✓ Profile saved";
+        pill.textContent = "✓ Saved";
         pill.classList.remove("hidden", "pill-muted");
         pill.classList.add("pill-green");
       }
@@ -361,6 +363,11 @@
 
   const hydrateFromProfile = (prof) => {
     if (!prof || typeof prof !== "object" || !appState.data) return;
+    if (typeof prof.name === "string" && prof.name.trim()) {
+      appState.profileName = prof.name.trim().slice(0, 64);
+    } else {
+      appState.profileName = "Default Profile";
+    }
     const osKey = appState.data.system?.os || "linux";
     const osPrefix = osKey === "windows" ? "win_" : (osKey === "macos" ? "mac_" : "lin_");
     const validIds = new Set((appState.data.catalog || []).map((i) => i.id));
@@ -1095,90 +1102,130 @@
     }
     sec.classList.remove("hidden");
 
+    const activeCount = tweaks.filter((tw) => Boolean(tw.current_state)).length;
+    const twStatus = appState.profileDiff?.step_statuses?.apply_system_tweaks;
+    const ffStatus = appState.profileDiff?.step_statuses?.set_default_browser_firefox;
+    const twQueued = appState.cartIds.has("apply_system_tweaks");
+    const ffQueued = appState.cartIds.has("set_default_browser_firefox");
+
     const cardsHtml = tweaks
       .map((tw) => {
-        const val = Boolean(appState.systemTweaks[tw.id]);
+        const checked = Boolean(appState.applySystemTweaks) && Boolean(appState.systemTweaks[tw.id]);
         const detail = tw.status_detail || "";
-        const isPartial = !tw.current_state && detail && /missing|partial/i.test(detail);
+        const isPartial = !tw.current_state && detail && /missing|partial|needs/i.test(detail);
         const stateCls = tw.current_state ? "pill-green" : isPartial ? "pill-amber" : "pill-muted";
         const stateTxt = tw.current_state
-          ? `Currently: ${detail || "On"}`
+          ? `✓ ${detail || "Active"}`
           : isPartial
-          ? `Currently: ${detail}`
-          : "Currently: Off";
+          ? detail
+          : "Not active";
+        const isQueued = tw.id === "default_browser_firefox" ? ffQueued : twQueued;
+        const profBadge = checked
+          ? isQueued
+            ? `<span class="pill pill-accent">🛒 Queued</span>`
+            : tw.current_state
+            ? `<span class="pill pill-green">In Profile</span>`
+            : `<span class="pill pill-amber">⚡ In Profile</span>`
+          : "";
         return `
-          <div class="tweak-item">
-            <div class="tweak-info">
-              <div class="tweak-name">${esc(tw.name)}</div>
-              <div class="tweak-desc">${esc(tw.description)}</div>
-              <div style="margin-top:6px; display:flex; gap:6px; flex-wrap:wrap;">
+          <div class="app-card ${checked ? "selected" : ""}" data-tweak-id="${esc(tw.id)}">
+            <input type="checkbox" ${checked ? "checked" : ""} aria-label="${esc(tw.name)}" />
+            <div class="app-card-body">
+              <div class="app-card-top">
+                <span class="app-name">${esc(tw.name)}</span>
+                ${tw.supports_user_override ? `<span class="pill pill-muted" style="font-size:10.5px;">Per-user override</span>` : ""}
+              </div>
+              <div class="app-desc">${esc(tw.description)}</div>
+              <div class="app-meta">
                 <span class="pill ${stateCls}">${esc(stateTxt)}</span>
+                ${profBadge}
                 ${tw.default_enabled ? `<span class="pill pill-accent">Recommended</span>` : ""}
               </div>
-            </div>
-            <div class="tri-seg">
-              <button type="button" class="tri-btn ${val ? "active" : ""}" data-sys-tweak="${esc(tw.id)}" data-val="enable">On</button>
-              <button type="button" class="tri-btn ${!val ? "active" : ""}" data-sys-tweak="${esc(tw.id)}" data-val="disable">Off</button>
             </div>
           </div>`;
       })
       .join("");
 
-    const twStatus = appState.profileDiff?.step_statuses?.apply_system_tweaks;
-    const twBadgeHtml = appState.applySystemTweaks && twStatus
-      ? twStatus.status === "applied"
-        ? `<span class="pill pill-green" style="margin-left:6px;">✓ In Sync</span>`
-        : appState.cartIds.has("apply_system_tweaks")
-        ? `<span class="pill pill-accent" style="margin-left:6px;">🛒 Queued</span>`
-        : `<button type="button" class="btn btn-ghost btn-sm" id="btnQueueSysTweaks" style="margin-left:6px;" title="${esc(twStatus.detail || "Pending diff")}">⚡ + Queue</button>`
+    const anyPending = (twStatus && twStatus.status !== "applied") || (ffStatus && ffStatus.status !== "applied");
+    const anyQueued = twQueued || ffQueued;
+    const twBadgeHtml = appState.applySystemTweaks
+      ? !anyPending && twStatus
+        ? `<span class="pill pill-green">✓ In Sync</span>`
+        : anyQueued
+        ? `<span class="pill pill-accent">🛒 Queued</span>`
+        : anyPending
+        ? `<button type="button" class="btn btn-ghost btn-sm" id="btnQueueSysTweaks" title="${esc(twStatus?.detail || "Pending diff")}">⚡ + Queue</button>`
+        : ""
       : "";
 
     sec.innerHTML = `
-      <div class="card-header" style="margin-bottom:4px;">
-        <div>
-          <h2>OS-Specific Tweaks (System-Wide Defaults) ${twBadgeHtml}</h2>
-          <p class="muted">Applied system-wide for all existing and future users. Individual users can override any tweak in Step 2; auto-saved to your profile folder.</p>
+      <div class="cat-header">
+        <div class="cat-title-wrap">
+          <h3 class="cat-title">🎛 System-Wide Tweaks</h3>
+          <span class="cat-count">${activeCount} / ${tweaks.length} active</span>
+          ${twBadgeHtml}
         </div>
-        <label class="toggle-inline" style="font-weight:700; color:var(--text);">
-          <input type="checkbox" id="chkApplySysTweaks" ${appState.applySystemTweaks ? "checked" : ""} />
-          <span>Save &amp; manage system-wide tweaks</span>
-        </label>
+        <div class="cat-actions">
+          <button type="button" class="btn btn-ghost btn-sm" data-tweak-action="recommended">Recommended</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-tweak-action="all">All</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-tweak-action="none">None</button>
+        </div>
       </div>
-      <div class="tweaks-grid ${appState.applySystemTweaks ? "" : "hidden"}">${cardsHtml}</div>
+      <div class="cat-grid">${cardsHtml}</div>
     `;
 
     $("btnQueueSysTweaks")?.addEventListener("click", () => {
-      appState.cartIds.add("apply_system_tweaks");
-      if (appState.systemTweaks.default_browser_firefox) appState.cartIds.add("set_default_browser_firefox");
+      if (twStatus && twStatus.status !== "applied") appState.cartIds.add("apply_system_tweaks");
+      if (appState.systemTweaks.default_browser_firefox && (!ffStatus || ffStatus.status !== "applied")) {
+        appState.cartIds.add("set_default_browser_firefox");
+      }
       renderSystemTweaks();
       renderProfileDiffBanner();
       updateCounters();
     });
 
-    $("chkApplySysTweaks")?.addEventListener("change", (e) => {
-      appState.applySystemTweaks = e.target.checked;
-      renderSystemTweaks();
-      if (e.target.checked) {
-        const q = ["apply_system_tweaks"];
-        if (appState.systemTweaks.default_browser_firefox) q.push("set_default_browser_firefox");
-        markProfileChanged(q);
-      } else {
-        markProfileChanged([], ["apply_system_tweaks", "set_default_browser_firefox"]);
-      }
-    });
-
-    sec.querySelectorAll("[data-sys-tweak]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const tid = btn.dataset.sysTweak;
-        const on = btn.dataset.val === "enable";
+    sec.querySelectorAll(".app-card[data-tweak-id]").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        const tid = card.dataset.tweakId;
+        const cb = card.querySelector('input[type="checkbox"]');
+        if (e.target !== cb) cb.checked = !cb.checked;
+        const on = cb.checked;
         appState.systemTweaks[tid] = on;
+        if (on) appState.applySystemTweaks = true;
+        else if (!Object.values(appState.systemTweaks).some(Boolean)) {
+          appState.applySystemTweaks = false;
+        }
+        if (tid === "default_browser_firefox") {
+          markProfileChanged(on ? ["set_default_browser_firefox"] : [], on ? [] : ["set_default_browser_firefox"]);
+        } else {
+          markProfileChanged(appState.applySystemTweaks ? ["apply_system_tweaks"] : [], appState.applySystemTweaks ? [] : ["apply_system_tweaks"]);
+        }
         renderSystemTweaks();
         renderUsers();
-        if (tid === "default_browser_firefox") {
-          markProfileChanged(on && appState.applySystemTweaks ? ["set_default_browser_firefox"] : [], on ? [] : ["set_default_browser_firefox"]);
-        } else {
-          markProfileChanged(appState.applySystemTweaks ? ["apply_system_tweaks"] : []);
+      });
+    });
+
+    sec.querySelectorAll("[data-tweak-action]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const act = btn.dataset.tweakAction;
+        for (const tw of tweaks) {
+          if (act === "all") appState.systemTweaks[tw.id] = true;
+          else if (act === "none") appState.systemTweaks[tw.id] = false;
+          else if (act === "recommended") appState.systemTweaks[tw.id] = Boolean(tw.default_enabled);
         }
+        appState.applySystemTweaks = act !== "none";
+        const q = [];
+        const uq = [];
+        if (act === "none") {
+          uq.push("apply_system_tweaks", "set_default_browser_firefox");
+        } else {
+          q.push("apply_system_tweaks");
+          if (appState.systemTweaks.default_browser_firefox) q.push("set_default_browser_firefox");
+          else uq.push("set_default_browser_firefox");
+        }
+        markProfileChanged(q, uq);
+        renderSystemTweaks();
+        renderUsers();
       });
     });
   };
@@ -1291,7 +1338,7 @@
           <span>Manage ${esc(dockLabel)} in profile</span>
         </label>
       </div>
-      <div class="dock-panels ${dc.enabled ? "" : "hidden"}">
+      <div class="dock-panels">
         ${removePanelHtml}
         <div class="dock-panel">
           <div class="dock-panel-head">
@@ -1370,7 +1417,10 @@
       btn.addEventListener("click", () => {
         const id = btn.dataset.dockRem;
         if (appState.dockConfig.remove_items.has(id)) appState.dockConfig.remove_items.delete(id);
-        else appState.dockConfig.remove_items.add(id);
+        else {
+          appState.dockConfig.remove_items.add(id);
+          appState.dockConfig.enabled = true;
+        }
         syncDockChanged();
       });
     });
@@ -1382,13 +1432,20 @@
         const path = btn.dataset.dockAddPath;
         if (kind === "terminal") {
           appState.dockConfig.add_terminal = !appState.dockConfig.add_terminal;
+          if (appState.dockConfig.add_terminal) appState.dockConfig.enabled = true;
         } else if (kind === "catalog") {
           if (appState.pinnedIds.has(id)) appState.pinnedIds.delete(id);
-          else appState.pinnedIds.add(id);
+          else {
+            appState.pinnedIds.add(id);
+            appState.dockConfig.enabled = true;
+          }
           renderCatalog();
         } else if (path) {
           if (appState.dockConfig.add_paths.has(path)) appState.dockConfig.add_paths.delete(path);
-          else appState.dockConfig.add_paths.add(path);
+          else {
+            appState.dockConfig.add_paths.add(path);
+            appState.dockConfig.enabled = true;
+          }
         }
         syncDockChanged();
       });
@@ -2557,6 +2614,10 @@
 
   const renderAll = () => {
     renderSystemHeader();
+    const pNameEl = $("profileNameInput");
+    if (pNameEl && document.activeElement !== pNameEl) {
+      pNameEl.value = appState.profileName || "Default Profile";
+    }
     renderProfileDiffBanner();
     renderSnapSection();
     renderSystemTweaks();
@@ -2774,6 +2835,23 @@
     $("btnTheme").addEventListener("click", toggleTheme);
     $("btnRescan").addEventListener("click", () => doRescan(true));
     $("btnPostRescan").addEventListener("click", () => doRescan(true));
+
+    $("profileNameInput")?.addEventListener("input", (e) => {
+      appState.profileName = e.target.value.slice(0, 64);
+      scheduleProfileSave();
+    });
+    $("profileNameInput")?.addEventListener("blur", (e) => {
+      const cleaned = (e.target.value || "").trim().slice(0, 64) || "Default Profile";
+      appState.profileName = cleaned;
+      e.target.value = cleaned;
+      scheduleProfileSave();
+    });
+    $("profileNameInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        e.target.blur();
+      }
+    });
 
     $("btnWpModalClose").addEventListener("click", () => $("wpModal").classList.add("hidden"));
     $("wpModal").addEventListener("click", (e) => {
@@ -3148,7 +3226,7 @@
         appState.diffBannerDismissed = false;
         const pill = $("profileSavePill");
         if (pill) {
-          pill.textContent = "✓ Profile imported";
+          pill.textContent = "✓ Imported";
           pill.classList.remove("hidden", "pill-muted", "pill-red");
           pill.classList.add("pill-green");
         }
@@ -3286,7 +3364,7 @@
         appState.cartIds.clear();
         const pill = $("profileSavePill");
         if (pill) {
-          pill.textContent = "✓ Profile loaded";
+          pill.textContent = "✓ Loaded";
           pill.classList.remove("hidden", "pill-muted", "pill-red");
           pill.classList.add("pill-green");
         }

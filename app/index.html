@@ -8,170 +8,184 @@
 </head>
 <body>
   <div class="app-shell">
-    <!-- Top Header -->
+    <!-- Unified Sticky Full-Width Workspace Header (Brand + Profile Name + Always-Visible Area Switcher + Utilities) -->
     <header class="topbar">
-      <div class="brand">
-        <div class="brand-logo" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-            <rect x="2.5" y="2.5" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.95"/>
-            <rect x="13" y="2.5" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.6"/>
-            <rect x="2.5" y="13" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.6"/>
-            <rect x="13" y="13" width="8.5" height="8.5" rx="2.2" stroke="currentColor" stroke-width="2.2"/>
-          </svg>
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <rect x="2.5" y="2.5" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.95"/>
+              <rect x="13" y="2.5" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.6"/>
+              <rect x="2.5" y="13" width="8.5" height="8.5" rx="2.2" fill="currentColor" opacity="0.6"/>
+              <rect x="13" y="13" width="8.5" height="8.5" rx="2.2" stroke="currentColor" stroke-width="2.2"/>
+            </svg>
+          </div>
+          <span class="brand-title">CrossOS</span>
         </div>
-        <div>
-          <div class="brand-title">CrossOS Setup</div>
-          <div class="brand-sub" id="osSummary">Detecting operating system…</div>
+
+        <div class="profile-chip" title="Active profile folder (auto-saved on every change). Click name to rename.">
+          <span class="profile-chip-icon" aria-hidden="true">🗂</span>
+          <input type="text" id="profileNameInput" class="profile-name-input" value="Default Profile" maxlength="64" aria-label="Active profile name" autocomplete="off" spellcheck="false" />
+          <span class="pill pill-muted hidden" id="profileSavePill">✓ Saved</span>
         </div>
       </div>
 
+      <!-- Always-Visible Main Area Switcher -->
+      <nav class="area-nav" aria-label="Main Workspace Areas">
+        <button type="button" class="step-tab active" data-step="1">
+          <span class="area-icon" aria-hidden="true">⚙</span>
+          <span class="step-label">System &amp; Apps</span>
+          <span class="step-badge" id="badgeApps">0</span>
+        </button>
+        <button type="button" class="step-tab" data-step="2">
+          <span class="area-icon" aria-hidden="true">👥</span>
+          <span class="step-label">Users</span>
+          <span class="step-badge" id="badgeUsers">0</span>
+        </button>
+        <button type="button" class="step-tab" data-step="3">
+          <span class="area-icon" aria-hidden="true">🛒</span>
+          <span class="step-label">Jobs &amp; Run</span>
+          <span class="step-badge" id="badgePlan">0</span>
+        </button>
+      </nav>
+
       <div class="topbar-actions">
-        <button class="btn btn-ghost btn-sm" id="btnSelfUpdate" title="Check for CrossOS Setup updates">⬆ Check Update</button>
-        <button class="btn btn-ghost btn-sm" id="btnUpgradeApps" title="Upgrade all currently installed apps (winget / brew / apt)">⚡ Upgrade Apps</button>
-        <button class="btn btn-ghost btn-sm hidden" id="btnDesktopIcon" title="Add CrossOS Setup launcher icon to Admin Desktop">🖥 Desktop Icon</button>
-        <button class="btn btn-ghost btn-sm" id="btnOpenLogs" title="Jump to saved run logs">Logs <span class="step-badge" id="badgeSavedLogs">0</span></button>
-        <span class="pill pill-muted hidden" id="profileSavePill" title="Active profile folder auto-saved on every change">✓ Saved</span>
-        <button class="btn btn-ghost btn-sm" id="btnImportJson" title="Import portable profile (.zip with images, or legacy .json)">📦 Import Profile</button>
+        <button class="btn btn-ghost btn-sm" id="btnImportJson" title="Import portable profile (.zip with images, or legacy .json)">📦 Import</button>
         <input type="file" id="fileImportJson" accept=".zip,.json,application/zip,application/json" hidden />
-        <button class="btn btn-ghost btn-sm" id="btnExportJson" title="Export active profile + imported wallpapers & avatars as a portable .zip">📦 Export Profile (.zip)</button>
+        <button class="btn btn-ghost btn-sm" id="btnExportJson" title="Export active profile + imported wallpapers & avatars as a portable .zip">📦 Export .zip</button>
         <button class="btn btn-ghost btn-sm" id="btnRescan" title="Re-scan installed software, settings & users">
           <span class="spin-icon" id="rescanIcon">↻</span> Re-Scan
         </button>
+        <button class="btn btn-ghost btn-sm" id="btnOpenLogs" title="Jump to saved run logs">Logs <span class="step-badge" id="badgeSavedLogs">0</span></button>
+        <button class="btn btn-ghost btn-sm" id="btnSelfUpdate" title="Check for CrossOS Setup updates">⬆ Update</button>
+        <button class="btn btn-ghost btn-sm hidden" id="btnDesktopIcon" title="Add CrossOS Setup launcher icon to Admin Desktop">🖥 Icon</button>
         <button class="btn btn-icon" id="btnTheme" title="Toggle Light / Dark theme" aria-label="Toggle theme">◐</button>
       </div>
     </header>
 
-    <!-- System Health Strip -->
+    <!-- Slim Full-Width System Info & Health Strip -->
     <section class="health-bar" id="healthBar">
-      <div class="health-pills" id="healthPills"></div>
+      <div class="health-inner">
+        <div class="os-summary-inline" id="osSummary">Detecting operating system…</div>
+        <div class="health-pills" id="healthPills"></div>
+      </div>
     </section>
 
-    <!-- Warnings Banner -->
-    <section class="warnings-banner hidden" id="warningsBanner"></section>
+    <!-- Full-Width Contextual Banners Stack -->
+    <div class="banners-wrap">
+      <!-- Warnings Banner -->
+      <section class="warnings-banner hidden" id="warningsBanner"></section>
 
-    <!-- Live Profile Diff Banner (shows differences between saved profile and current computer) -->
-    <section class="profile-diff-banner hidden" id="profileDiffBanner">
-      <div class="profile-diff-top">
+      <!-- Unified Admin Auth Unlock Bar (macOS & Linux GUI-once prompt — terminal never asks in GUI mode) -->
+      <section class="macos-auth-banner hidden" id="macosAuthBanner">
         <div>
-          <strong id="profileDiffTitle">⚡ Profile Diff</strong>
-          <div class="muted" id="profileDiffSummary">Some saved profile settings are not yet applied on this computer.</div>
+          <strong id="adminAuthTitle">🔐 Enter Admin Password Once</strong>
+          <div class="muted" id="adminAuthDesc">Enter your administrator password once here (held in memory only) for software installs, user management, wallpaper/Dock, and system tweaks.</div>
         </div>
-        <div class="profile-diff-actions">
-          <button type="button" class="btn btn-primary btn-sm" id="btnAddAllDiffs">+ Add All to Queue</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnToggleDiffDetails">Show Diffs</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnDismissDiffBanner" aria-label="Dismiss">✕</button>
+        <div id="macosAuthForm" class="macos-auth-form" role="group" aria-label="Admin Password Unlock">
+          <input type="text" id="macosAdminPass" class="secret-input" placeholder="Admin password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
+          <button type="button" class="btn btn-primary btn-sm" id="btnMacosAuth">Unlock Admin</button>
         </div>
-      </div>
-      <div class="profile-diff-list hidden" id="profileDiffList"></div>
-    </section>
-
-    <!-- Prominent Colorful Timer-Based Completion Banner (visible from any tab when a run finishes) -->
-    <section class="completion-banner hidden" id="completionBanner">
-      <div class="completion-main">
-        <div class="completion-icon" id="completionIcon">🎉</div>
-        <div>
-          <div class="completion-title" id="completionTitle">Setup Complete!</div>
-          <div class="completion-meta" id="completionMeta">Finished 0s ago · Total duration: 0s</div>
-        </div>
-      </div>
-      <div class="completion-actions">
-        <button class="btn btn-sm completion-btn" id="btnBannerViewLog">View Log</button>
-        <button class="btn btn-sm completion-btn" id="btnBannerRescan">Re-Scan</button>
-        <button class="btn btn-sm completion-btn hidden" id="btnBannerRetry">Retry Failed</button>
-        <button class="btn btn-sm completion-btn-ghost" id="btnBannerDismiss" aria-label="Dismiss">✕</button>
-      </div>
-    </section>
-
-    <!-- Unified Admin Auth Unlock Bar (macOS & Linux GUI-once prompt — terminal never asks in GUI mode) -->
-    <section class="macos-auth-banner hidden" id="macosAuthBanner">
-      <div>
-        <strong id="adminAuthTitle">🔐 Enter Admin Password Once</strong>
-        <div class="muted" id="adminAuthDesc">Enter your administrator password once here (held in memory only) for software installs, user management, wallpaper/Dock, and system tweaks.</div>
-      </div>
-      <div id="macosAuthForm" class="macos-auth-form" role="group" aria-label="Admin Password Unlock">
-        <input type="text" id="macosAdminPass" class="secret-input" placeholder="Admin password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" />
-        <button type="button" class="btn btn-primary btn-sm" id="btnMacosAuth">Unlock Admin</button>
-      </div>
-    </section>
-
-    <!-- 3-Step Guided Stepper -->
-    <nav class="stepper" aria-label="Setup Steps">
-      <button class="step-tab active" data-step="1">
-        <span class="step-num">1</span>
-        <span class="step-label">System &amp; Apps</span>
-        <span class="step-badge" id="badgeApps">0</span>
-      </button>
-      <div class="step-connector"></div>
-      <button class="step-tab" data-step="2">
-        <span class="step-num">2</span>
-        <span class="step-label">Users &amp; Per-User</span>
-        <span class="step-badge" id="badgeUsers">0</span>
-      </button>
-      <div class="step-connector"></div>
-      <button class="step-tab" data-step="3">
-        <span class="step-num">3</span>
-        <span class="step-label">Review &amp; Run</span>
-        <span class="step-badge" id="badgePlan">0</span>
-      </button>
-    </nav>
-
-    <!-- Main Content -->
-    <main class="main-content">
-      <!-- STEP 1: System & Apps -->
-      <section class="step-panel active" id="step1">
-        <div class="toolbar">
-          <div class="preset-group">
-            <span class="toolbar-label">Presets:</span>
-            <button class="chip chip-preset" data-preset="ai_dev">AI / Python Dev (Full)</button>
-            <button class="chip chip-preset" data-preset="desktop">Day-to-Day Desktop</button>
-            <button class="chip chip-preset" data-preset="recommended">Missing Recommended</button>
-            <button class="chip chip-preset" data-preset="none">Clear All</button>
-          </div>
-          <div class="filter-group">
-            <label class="toggle-inline">
-              <input type="checkbox" id="chkHideInstalled" />
-              <span>Hide installed</span>
-            </label>
-            <div class="search-box">
-              <input type="search" id="searchApps" placeholder="Filter apps &amp; settings…" />
-            </div>
-          </div>
-        </div>
-
-        <!-- Linux Snap Cleanup Panel (hidden on Win/Mac) -->
-        <div class="snap-card hidden" id="snapSection"></div>
-
-        <!-- OS-Specific System-Wide Tweaks (Overrideable Per User in Step 2) -->
-        <div class="card tweaks-card hidden" id="systemTweaksSection"></div>
-
-        <!-- Unified Dock / Taskbar Configuration (Remove Items & Pin Terminal / Installed Apps) -->
-        <div class="card dock-card hidden" id="dockConfigSection"></div>
-
-        <!-- Developer Terminal Starting Folder (Dev Tweak) -->
-        <div class="card dev-terminal-card" id="devTerminalSection">
-          <div class="dev-terminal-row">
-            <div>
-              <div style="font-weight:700; font-size:14.2px;">📁 Default Terminal / CMD Starting Folder <span class="pill pill-accent" style="margin-left:6px;">Dev Tweak</span></div>
-              <p class="muted">Optional starting directory when you open an interactive Terminal / Command Prompt / PowerShell window (safely ignored by scripts; included in Export JSON).</p>
-            </div>
-            <div class="dev-terminal-input-wrap">
-              <input type="text" id="inputTerminalDefaultDir" class="wallpaper-input" placeholder="e.g. ~/dev (leave blank for OS default)" />
-            </div>
-          </div>
-        </div>
-
-        <!-- Dynamic Category Sections -->
-        <div id="catalogContainer"></div>
       </section>
 
-      <!-- STEP 2: Users & Per-User Setup -->
+      <!-- Live Profile Diff Banner (shows differences between saved profile and current computer) -->
+      <section class="profile-diff-banner hidden" id="profileDiffBanner">
+        <div class="profile-diff-top">
+          <div>
+            <strong id="profileDiffTitle">⚡ Profile Diff</strong>
+            <div class="muted" id="profileDiffSummary">Some saved profile settings are not yet applied on this computer.</div>
+          </div>
+          <div class="profile-diff-actions">
+            <button type="button" class="btn btn-primary btn-sm" id="btnAddAllDiffs">+ Add All to Queue</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnToggleDiffDetails">Show Diffs</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnDismissDiffBanner" aria-label="Dismiss">✕</button>
+          </div>
+        </div>
+        <div class="profile-diff-list hidden" id="profileDiffList"></div>
+      </section>
+
+      <!-- Prominent Colorful Timer-Based Completion Banner (visible from any area when a run finishes) -->
+      <section class="completion-banner hidden" id="completionBanner">
+        <div class="completion-main">
+          <div class="completion-icon" id="completionIcon">🎉</div>
+          <div>
+            <div class="completion-title" id="completionTitle">Setup Complete!</div>
+            <div class="completion-meta" id="completionMeta">Finished 0s ago · Total duration: 0s</div>
+          </div>
+        </div>
+        <div class="completion-actions">
+          <button class="btn btn-sm completion-btn" id="btnBannerViewLog">View Log</button>
+          <button class="btn btn-sm completion-btn" id="btnBannerRescan">Re-Scan</button>
+          <button class="btn btn-sm completion-btn hidden" id="btnBannerRetry">Retry Failed</button>
+          <button class="btn btn-sm completion-btn-ghost" id="btnBannerDismiss" aria-label="Dismiss">✕</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- Full-Width Main Workspace -->
+    <main class="main-content">
+      <!-- AREA 1: System & Apps -->
+      <section class="step-panel active" id="step1">
+        <!-- Zone 1: OS Tweaks, Desktop Environment & Shell -->
+        <div class="workspace-group">
+          <!-- Linux Snap Cleanup Panel (hidden on Win/Mac) -->
+          <div class="snap-card hidden" id="snapSection"></div>
+
+          <!-- OS-Specific System-Wide Tweaks (Always visible like Software Catalog, with Recommended/All/None) -->
+          <section class="cat-section tweaks-catalog-section hidden" id="systemTweaksSection"></section>
+
+          <!-- Unified Dock / Taskbar Configuration (Remove Items & Pin Terminal / Installed Apps) -->
+          <div class="card dock-card hidden" id="dockConfigSection"></div>
+
+          <!-- Developer Terminal Starting Folder (grouped cleanly with OS/Shell tweaks) -->
+          <div class="card dev-terminal-card" id="devTerminalSection">
+            <div class="dev-terminal-row">
+              <div>
+                <div style="font-weight:700; font-size:14px;">📁 Default Terminal / Shell Starting Folder <span class="pill pill-accent" style="margin-left:6px;">Dev Tweak</span></div>
+                <p class="muted">Optional starting directory for interactive Terminal / Command Prompt / PowerShell sessions (ignored by scripts; saved in your profile).</p>
+              </div>
+              <div class="dev-terminal-input-wrap">
+                <input type="text" id="inputTerminalDefaultDir" class="wallpaper-input" placeholder="e.g. ~/dev (leave blank for OS default)" />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Zone 2: Software Catalog (Presets, Upgrade & Search directly beside the apps they control) -->
+        <div class="workspace-group software-zone">
+          <div class="toolbar">
+            <div class="preset-group">
+              <span class="toolbar-label">Software Presets:</span>
+              <button class="chip chip-preset" data-preset="ai_dev">AI / Python Dev (Full)</button>
+              <button class="chip chip-preset" data-preset="desktop">Day-to-Day Desktop</button>
+              <button class="chip chip-preset" data-preset="recommended">Missing Recommended</button>
+              <button class="chip chip-preset" data-preset="none">Clear All</button>
+            </div>
+            <div class="filter-group">
+              <button class="btn btn-ghost btn-sm" id="btnUpgradeApps" title="Upgrade all currently installed apps (winget / brew / apt)">⚡ Upgrade Installed</button>
+              <label class="toggle-inline">
+                <input type="checkbox" id="chkHideInstalled" />
+                <span>Hide installed</span>
+              </label>
+              <div class="search-box">
+                <input type="search" id="searchApps" placeholder="Filter software…" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Dynamic Category Sections -->
+          <div id="catalogContainer"></div>
+        </div>
+      </section>
+
+      <!-- AREA 2: Users & Per-User Setup -->
       <section class="step-panel" id="step2">
         <div class="users-layout">
           <div class="card create-user-card">
             <div class="card-header">
               <div>
                 <h2>Create Standard User Account</h2>
-                <p class="muted" id="createUserHint">Creates the OS account immediately so it appears below. Per-user scripts, wallpaper, Git identity, and tweaks are then applied when you run Step 3.</p>
+                <p class="muted" id="createUserHint">Creates the OS account immediately so it appears below. Per-user scripts, wallpaper, Git identity, and tweaks are then applied when you run Jobs &amp; Run.</p>
               </div>
               <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
                 <span class="pill pill-accent">Runs immediately</span>
@@ -202,7 +216,7 @@
             <div class="form-msg hidden" id="createUserMsg"></div>
           </div>
 
-          <!-- Users present in an imported profile JSON that do not exist on this PC yet -->
+          <!-- Users present in an imported profile that do not exist on this PC yet -->
           <div class="card imported-users-card hidden" id="importedUsersSection"></div>
 
           <div class="section-header-row">
@@ -217,12 +231,13 @@
         </div>
       </section>
 
-      <!-- STEP 3: Review & Run -->
+      <!-- AREA 3: Jobs & Run (Full-Width 2-Column Split Workspace) -->
       <section class="step-panel" id="step3">
+        <!-- Unified Action + Power Bar -->
         <div class="review-header card">
           <div class="review-summary">
-            <h2 id="runTitle">Execution Plan Preview</h2>
-            <p class="muted" id="runSubtitle">Review every command before running. System sleep is automatically inhibited while setup executes.</p>
+            <h2 id="runTitle">To-Do Queue &amp; Execution Plan</h2>
+            <p class="muted" id="runSubtitle">Review or remove queued jobs before running. System sleep is automatically inhibited while setup executes.</p>
           </div>
           <div class="review-actions">
             <button class="btn btn-ghost btn-sm hidden" id="btnBackToQueue">Edit Queue</button>
@@ -234,11 +249,11 @@
           </div>
         </div>
 
-        <!-- Post-Run Power Action Controls -->
+        <!-- Compact Inline Post-Run Power Bar -->
         <div class="power-card card">
           <div class="power-left">
             <div class="power-title">After Setup Finishes</div>
-            <p class="muted">Optional automatic power action with a 30-second cancellable countdown. Logs are always saved to disk first. Changeable even while running.</p>
+            <p class="muted">Optional 30s cancellable power action (logs flush to disk first; changeable while running).</p>
           </div>
           <div class="power-controls">
             <div class="segmented" role="radiogroup" aria-label="Post-run power action">
@@ -262,71 +277,78 @@
           <button class="btn btn-danger" id="btnCancelPower">Cancel Power Action</button>
         </div>
 
-        <div class="progress-wrap hidden" id="progressWrap">
-          <div class="progress-meta">
-            <span id="progressText">0 / 0 completed</span>
-            <span id="progressPct">0%</span>
-          </div>
-          <div class="progress-track">
-            <div class="progress-fill" id="progressFill" style="width: 0%"></div>
-          </div>
-        </div>
-
-        <div class="reboot-banner hidden" id="rebootBanner">
-          <div>
-            <strong>Reboot Recommended</strong> — Some installed tools (e.g., drivers, SDKs, PATH or system settings) take full effect after restarting your computer.
-          </div>
-          <button class="btn btn-ghost btn-sm" id="btnPostRescan">Re-Scan &amp; Verify Now</button>
-        </div>
-
-        <div class="admin-lock-banner hidden" id="planAdminLockBanner">
-          <div>
-            <strong>🔒 Admin Password Required</strong>
-            <div class="muted" id="planAdminLockText">Some queued jobs require administrator privileges. Enter your admin password at the top before starting.</div>
-          </div>
-          <button type="button" class="btn btn-primary btn-sm" id="btnJumpToAdminUnlock">🔐 Unlock Admin ↑</button>
-        </div>
-
-        <div class="plan-list" id="planList"></div>
-
-        <!-- Live Terminal Drawer -->
-        <div class="console-card">
-          <div class="console-header">
-            <div class="console-title">
-              <span class="dot" id="consoleDot"></span>
-              <span id="consoleHeading">Live Output Console</span>
-              <span class="muted" id="logCount">(0 lines)</span>
-              <span class="pill pill-muted hidden" id="activeLogFilePill"></span>
+        <!-- 2-Column Split Workspace: Left = Queue / Steps, Right = Live Console & Saved Logs -->
+        <div class="jobs-split">
+          <div class="jobs-left">
+            <div class="progress-wrap hidden" id="progressWrap">
+              <div class="progress-meta">
+                <span id="progressText">0 / 0 completed</span>
+                <span id="progressPct">0%</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" id="progressFill" style="width: 0%"></div>
+              </div>
             </div>
-            <div class="console-controls">
-              <button class="btn btn-ghost btn-sm hidden" id="btnBackToLive">Back to Live</button>
-              <input type="search" id="logFilter" class="console-filter" placeholder="Filter logs…" />
-              <label class="toggle-inline">
-                <input type="checkbox" id="chkAutoScroll" checked />
-                <span>Auto-scroll</span>
-              </label>
-            </div>
-          </div>
-          <pre class="console-body" id="consoleBody">Ready. Click "Start Setup" to begin.</pre>
-        </div>
 
-        <!-- Saved Run Logs History -->
-        <div class="card saved-logs-card" id="savedLogsSection">
-          <div class="card-header" style="margin-bottom:10px;">
-            <div>
-              <h2>Saved Run Logs</h2>
-              <p class="muted">Every run is automatically saved to <code id="logsDirPath">logs/</code> so you can inspect or download it at any time — even after a shutdown or reboot.</p>
+            <div class="reboot-banner hidden" id="rebootBanner">
+              <div>
+                <strong>Reboot Recommended</strong> — Some installed tools (e.g., drivers, SDKs, PATH or system settings) take full effect after restarting your computer.
+              </div>
+              <button class="btn btn-ghost btn-sm" id="btnPostRescan">Re-Scan &amp; Verify Now</button>
             </div>
-            <button class="btn btn-ghost btn-sm" id="btnRefreshLogs">↻ Refresh</button>
+
+            <div class="admin-lock-banner hidden" id="planAdminLockBanner">
+              <div>
+                <strong>🔒 Admin Password Required</strong>
+                <div class="muted" id="planAdminLockText">Some queued jobs require administrator privileges. Enter your admin password at the top before starting.</div>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" id="btnJumpToAdminUnlock">🔐 Unlock Admin ↑</button>
+            </div>
+
+            <div class="plan-list" id="planList"></div>
           </div>
-          <div class="saved-logs-list" id="savedLogsList">
-            <div class="muted">No saved run logs yet.</div>
+
+          <div class="jobs-right">
+            <!-- Live Terminal Output -->
+            <div class="console-card">
+              <div class="console-header">
+                <div class="console-title">
+                  <span class="dot" id="consoleDot"></span>
+                  <span id="consoleHeading">Live Output Console</span>
+                  <span class="muted" id="logCount">(0 lines)</span>
+                  <span class="pill pill-muted hidden" id="activeLogFilePill"></span>
+                </div>
+                <div class="console-controls">
+                  <button class="btn btn-ghost btn-sm hidden" id="btnBackToLive">Back to Live</button>
+                  <input type="search" id="logFilter" class="console-filter" placeholder="Filter logs…" />
+                  <label class="toggle-inline">
+                    <input type="checkbox" id="chkAutoScroll" checked />
+                    <span>Auto-scroll</span>
+                  </label>
+                </div>
+              </div>
+              <pre class="console-body" id="consoleBody">Ready. Click "Start Setup" to begin.</pre>
+            </div>
+
+            <!-- Saved Run Logs History -->
+            <div class="card saved-logs-card" id="savedLogsSection">
+              <div class="card-header" style="margin-bottom:10px;">
+                <div>
+                  <h2>Saved Run Logs</h2>
+                  <p class="muted">Saved automatically to <code id="logsDirPath">logs/</code> for inspection or download anytime.</p>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="btnRefreshLogs">↻ Refresh</button>
+              </div>
+              <div class="saved-logs-list" id="savedLogsList">
+                <div class="muted">No saved run logs yet.</div>
+              </div>
+            </div>
           </div>
         </div>
       </section>
     </main>
 
-    <!-- Sticky Footer Status & Action Bar -->
+    <!-- Sticky Full-Width Footer Status & Action Bar -->
     <footer class="bottom-bar" id="bottomBar">
       <div class="bottom-left">
         <div class="bottom-summary" id="bottomSummary">0 items queued</div>
@@ -335,7 +357,7 @@
       <div class="bottom-actions">
         <button class="btn btn-ghost hidden" id="btnPrevStep">← Back</button>
         <button class="btn btn-primary" id="btnNextStep">Next: Users →</button>
-        <button type="button" class="btn btn-queue-cart" id="btnQueueCart" title="View & edit queued To-Do jobs in Review & Run">
+        <button type="button" class="btn btn-queue-cart" id="btnQueueCart" title="View & edit queued To-Do jobs in Jobs & Run">
           <span class="cart-icon" aria-hidden="true">🛒</span>
           <span class="cart-label">Queue</span>
           <span class="cart-count" id="queueCartCount">0</span>

@@ -1741,7 +1741,48 @@ def get_os_tweaks_catalog(sys_info: dict, scanner: InstalledScanner) -> list[dic
         pah_ok, _ = _detect_mac_pref_all_users("NSGlobalDomain", "ApplePressAndHoldEnabled", {"0", "false"}, check_global=False)
         kb_ok = kr_ok and pah_ok
         kb_detail = kr_detail if not kr_ok else ("Enabled" if kb_ok else "Partial (Press-and-Hold still on)")
+        alttab_app_ok = Path("/Applications/AltTab.app").is_dir()
+        at_pref_ok, at_pref_detail = _detect_mac_pref_all_users(
+            "com.lwouis.alt-tab-macos", "settingsWindowShownOnFirstLaunch", {"true", "1"}, check_global=False
+        )
+        at_la_missing: list[str] = []
+        if alttab_app_ok:
+            curr_u = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+            if curr_u and not Path(f"/Users/{curr_u}/Library/LaunchAgents/com.lwouis.alt-tab-macos.plist").is_file():
+                at_la_missing.append(curr_u)
+            can_sudo_silent = MAC_SUDO.is_cached() or (os.geteuid() == 0)
+            if can_sudo_silent:
+                rc_u, out_u, _ = run_quick(["dscl", ".", "list", "/Users", "UniqueID"], timeout=5)
+                if rc_u == 0 and out_u:
+                    for line in out_u.splitlines():
+                        parts = line.split()
+                        if len(parts) == 2 and parts[1].isdigit():
+                            uname, uid = parts[0], int(parts[1])
+                            if uid >= 501 and uname != "nobody" and not uname.startswith("_") and uname != curr_u:
+                                la_p = f"/Users/{uname}/Library/LaunchAgents/com.lwouis.alt-tab-macos.plist"
+                                cmd = ["test", "-f", la_p] if os.geteuid() == 0 else ["sudo", "test", "-f", la_p]
+                                rc_la, _, _ = run_quick(cmd, timeout=4)
+                                if rc_la != 0:
+                                    at_la_missing.append(uname)
+        alttab_ok = alttab_app_ok and at_pref_ok and not at_la_missing
+        if not alttab_app_ok:
+            alttab_detail = "Not installed"
+        elif alttab_ok:
+            alttab_detail = "Pre-configured (all users)"
+        elif at_la_missing:
+            alttab_detail = f"Auto-start missing for: {', '.join(at_la_missing[:3])}"
+        else:
+            alttab_detail = at_pref_detail or "Needs pre-configuration"
         tweaks.extend([
+            {
+                "id": "mac_win_switcher",
+                "name": "Windows-Style Alt+Tab Switcher (Pre-configured)",
+                "description": "Installs & pre-configures AltTab for all users: auto-start at login, skips first-launch setup wizard, strips Gatekeeper quarantine, and starts immediately.",
+                "default_enabled": True,
+                "current_state": alttab_ok,
+                "status_detail": alttab_detail,
+                "supports_user_override": False,
+            },
             {
                 "id": "mac_scroll_windows",
                 "name": "Windows-Style Mouse Scroll Direction",
@@ -3344,6 +3385,7 @@ def _map_canonical_to_os_ids(canonical_list: list[str], valid_ids: set[str]) -> 
 def default_profile() -> dict:
     return {
         "crossos_profile_version": 4,
+        "name": "Default Profile",
         "updated_at": "",
         "selected_apps": [],
         "pinned_apps": [],
@@ -3373,6 +3415,8 @@ def _normalize_profile_dict(raw: dict, existing: dict | None = None) -> dict:
     """Normalize v2/v3/v4 profile JSON into canonical v4 schema while preserving other-OS settings."""
     base = default_profile()
     if isinstance(existing, dict):
+        if isinstance(existing.get("name"), str) and existing["name"].strip():
+            base["name"] = existing["name"].strip()[:64]
         # Preserve other-OS dock lists and tweaks from existing profile on disk
         ex_dock = existing.get("dock_config") or {}
         if isinstance(ex_dock.get("remove_items_by_os"), dict):
@@ -3388,6 +3432,9 @@ def _normalize_profile_dict(raw: dict, existing: dict | None = None) -> dict:
 
     if not isinstance(raw, dict):
         return base
+
+    if isinstance(raw.get("name"), str) and raw["name"].strip():
+        base["name"] = raw["name"].strip()[:64]
 
     # Selected apps (support both v4 selected_apps and v2/v3 selected_ids)
     raw_sel = raw.get("selected_apps") if isinstance(raw.get("selected_apps"), list) else raw.get("selected_ids")
@@ -5799,6 +5846,15 @@ done
 """
             self._run_subprocess(["bash", "-c", prep_cmd], sid)
 
+            if "mac_win_switcher" in tweaks:
+                cfg_script = str(REPO_ROOT / "mac" / "settings" / "admin_configure_alttab.sh")
+                if tweaks["mac_win_switcher"]:
+                    if not Path("/Applications/AltTab.app").is_dir():
+                        inst_script = str(REPO_ROOT / "mac" / "installers" / "install_app_alttab.sh")
+                        rc = self._run_subprocess(["bash", inst_script], sid) or rc
+                    rc = self._run_subprocess(["bash", cfg_script], sid) or rc
+                else:
+                    rc = self._run_subprocess(["bash", cfg_script, "--disable"], sid) or rc
             if "mac_scroll_windows" in tweaks:
                 if tweaks["mac_scroll_windows"]:
                     script = str(REPO_ROOT / "mac" / "settings" / "admin_mouse_scroll_windows.sh")
@@ -6445,7 +6501,9 @@ def make_handler(state: CrossOSState):
 
                 if route == "/api/profile/export-zip":
                     zdata = export_profile_zip(state.profile)
-                    fname = f"crossos-profile-{datetime.now().strftime('%Y%m%d')}.zip"
+                    raw_name = str((state.profile or {}).get("name") or "default").strip()
+                    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", raw_name).strip("-").lower() or "default"
+                    fname = f"crossos-profile-{slug}-{datetime.now().strftime('%Y%m%d')}.zip"
                     self.send_response(200)
                     self.send_header("Content-Type", "application/zip")
                     self.send_header("Content-Disposition", f'attachment; filename="{fname}"')

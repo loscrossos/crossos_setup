@@ -15,3 +15,10 @@ elif [ -d "/Applications/AltTab.app" ]; then
 else
     script -q /dev/null brew install --cask alt-tab
 fi
+
+# Pre-configure AltTab for all users (auto-start at login, skip first-launch wizard, strip quarantine)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+CONFIG_SCRIPT="$SCRIPT_DIR/../settings/admin_configure_alttab.sh"
+if [ -f "$CONFIG_SCRIPT" ]; then
+    bash "$CONFIG_SCRIPT" || true
+fi

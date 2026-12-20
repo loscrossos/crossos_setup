@@ -228,6 +228,12 @@ PYEOF
     sudo -H -u "$USERNAME" defaults import com.apple.SetupAssistant "$USER_SA_PLIST" 2>/dev/null || true
     sudo killall -u "$USERNAME" cfprefsd 2>/dev/null || true
 
+    # Pre-configure AltTab for this new user if AltTab.app is installed
+    ALTTAB_CFG="$(cd "$(dirname "$0")" && pwd)/settings/admin_configure_alttab.sh"
+    if [ -d "/Applications/AltTab.app" ] && [ -f "$ALTTAB_CFG" ]; then
+        bash "$ALTTAB_CFG" "$USERNAME" || true
+    fi
+
     echo "User '$USERNAME' created successfully (standard non-admin account, macOS Setup Assistant skipped)."
 
 elif [ "$ACTION" = "delete" ]; then
