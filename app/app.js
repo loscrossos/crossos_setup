@@ -1428,6 +1428,7 @@
         btn.textContent = "Applying…";
         try {
           const res = await api("/api/users/apply-privacy", "POST", { username: uname, privacy_options: opts });
+          if (appState.userConfigs[uname]) appState.userConfigs[uname].privacy_options = [];
           renderUsers();
           updateCounters();
           toast(res.message || `Privacy options applied for "${uname}"`);
@@ -1463,6 +1464,9 @@
         btn.textContent = "Applying…";
         try {
           const res = await api("/api/users/set-wallpaper", "POST", { username: uname, wallpaper_path: wpath });
+          if (appState.userConfigs[uname]) appState.userConfigs[uname].wallpaper_path = "";
+          renderUsers();
+          updateCounters();
           toast(res.message || `Wallpaper applied for "${uname}"`);
           setImmediateStatus("ok", res.message || `Wallpaper applied for "${uname}"`);
         } catch (err) {
@@ -1599,7 +1603,9 @@
         try {
           const res = await api("/api/users/set-avatar", "POST", { username: uname, avatar_path: apath });
           if (res.users) appState.data.users = res.users;
+          if (appState.userConfigs[uname]) appState.userConfigs[uname].avatar_path = "";
           renderUsers();
+          updateCounters();
           toast(res.message || `User picture updated for "${uname}"`);
           setImmediateStatus("ok", res.message || `User picture updated for "${uname}"`);
         } catch (err) {
@@ -1659,7 +1665,7 @@
     }
   };
 
-  const removePlanStep = (step) => {
+  const unqueueStepState = (step) => {
     if (!step) return;
     const meta = step.remove_meta || {};
     const kind = meta.kind || "";
@@ -1715,7 +1721,22 @@
     } else if (appState.selectedIds.has(step.id)) {
       appState.selectedIds.delete(step.id);
     }
+  };
 
+  const clearCompletedStepsFromQueue = (steps) => {
+    let cleared = 0;
+    for (const s of steps || []) {
+      if (s && s.status === "done") {
+        unqueueStepState(s);
+        cleared += 1;
+      }
+    }
+    return cleared;
+  };
+
+  const removePlanStep = (step) => {
+    if (!step) return;
+    unqueueStepState(step);
     renderSnapSection();
     renderSystemTweaks();
     renderDockConfig();
@@ -2129,6 +2150,10 @@
       const { index, step } = JSON.parse(e.data);
       if (appState.job.steps && appState.job.steps[index]) {
         appState.job.steps[index] = step;
+        if (step && step.status === "done") {
+          unqueueStepState(step);
+          updateCounters();
+        }
         renderPlanAndJob();
       }
     });
@@ -2166,13 +2191,15 @@
 
     es.addEventListener("run_finished", async (e) => {
       appState.job = JSON.parse(e.data);
+      clearCompletedStepsFromQueue(appState.job.steps || []);
       appState.completionDismissed = false;
       appState.viewingFinishedRun = true;
+      renderAll();
       renderPlanAndJob();
       renderLogs();
       renderCompletionBanner();
       await refreshSavedLogs();
-      toast("Setup finished — log saved to disk");
+      toast("Setup finished — completed jobs cleared from queue");
       await doRescan(true, true);
     });
   };
