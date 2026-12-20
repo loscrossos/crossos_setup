@@ -59,6 +59,11 @@
     immediateFeedback: null, // { kind: "ok" | "err", text: string }
     lastQueueCount: null,
     viewingFinishedRun: false,
+    cartIds: new Set(), // step IDs queued in the Shopping Cart (distinct from saved desired profile!)
+    profileDiff: null, // live diff between saved profile and actual machine state
+    diffBannerDismissed: false,
+    diffDetailsOpen: false,
+    profileSaveTimer: null,
     sse: null,
     activePreset: "recommended",
   };
@@ -130,25 +135,296 @@
     return Boolean(dc.enabled && anyOp);
   };
 
+  const osStepPrefix = () => {
+    const osKey = appState.data?.system?.os || "linux";
+    return osKey === "windows" ? "win" : (osKey === "macos" ? "mac" : "lin");
+  };
+
+  const userStepId = (uname, suffix) => `user_${osStepPrefix()}_${uname}_${suffix}`;
+
+  const buildProfilePayload = () => {
+    const usersDict = {};
+    for (const u of appState.data?.users || []) {
+      const cfg = appState.userConfigs[u.username] || {};
+      usersDict[u.username] = {
+        username: u.username,
+        display_name: u.display_name || cfg.display_name || u.username,
+        is_admin: Boolean(u.is_admin),
+        tasks: Array.isArray(cfg.tasks) ? [...cfg.tasks] : [],
+        privacy_options: Array.isArray(cfg.privacy_options) ? [...cfg.privacy_options] : [],
+        avatar_path: (cfg.avatar_path || "").trim(),
+        wallpaper_path: (cfg.wallpaper_path || "").trim(),
+        git_name: (cfg.git_name || "").trim(),
+        git_email: (cfg.git_email || "").trim(),
+        tweak_overrides: { ...(cfg.tweak_overrides || {}) },
+      };
+    }
+    for (const bp of appState.importedMissingUsers || []) {
+      if (bp && bp.username && !usersDict[bp.username]) {
+        usersDict[bp.username] = {
+          username: bp.username,
+          display_name: bp.display_name || bp.username,
+          is_admin: Boolean(bp.is_admin),
+          tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
+          privacy_options: Array.isArray(bp.privacy_options) ? [...bp.privacy_options] : [],
+          avatar_path: (bp.avatar_path || "").trim(),
+          wallpaper_path: (bp.wallpaper_path || "").trim(),
+          git_name: (bp.git_name || "").trim(),
+          git_email: (bp.git_email || "").trim(),
+          tweak_overrides: { ...(bp.tweak_overrides || {}) },
+        };
+      }
+    }
+    return {
+      crossos_profile_version: 4,
+      os: appState.data?.system?.os,
+      selected_ids: Array.from(appState.selectedIds),
+      pinned_ids: Array.from(appState.pinnedIds),
+      dock_config: {
+        enabled: Boolean(appState.dockConfig.enabled),
+        add_terminal: Boolean(appState.dockConfig.add_terminal),
+        remove_items: Array.from(appState.dockConfig.remove_items),
+        add_catalog_ids: Array.from(appState.pinnedIds),
+        add_paths: Array.from(appState.dockConfig.add_paths),
+        replace_defaults: Boolean(appState.dockConfig.replace_defaults),
+      },
+      terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
+      snap_cleanup: { ...appState.snapCleanup },
+      apply_system_tweaks: Boolean(appState.applySystemTweaks),
+      system_tweaks: { ...appState.systemTweaks },
+      users: usersDict,
+      post_action: appState.postAction,
+      power_only_on_success: Boolean(appState.powerOnlyOnSuccess),
+    };
+  };
+
   const buildPayload = () => ({
-    selected_ids: Array.from(appState.selectedIds),
-    pinned_ids: Array.from(appState.pinnedIds),
-    dock_config: {
-      enabled: Boolean(appState.dockConfig.enabled),
-      add_terminal: Boolean(appState.dockConfig.add_terminal),
-      remove_items: Array.from(appState.dockConfig.remove_items),
-      add_catalog_ids: Array.from(appState.pinnedIds),
-      add_paths: Array.from(appState.dockConfig.add_paths),
-      replace_defaults: Boolean(appState.dockConfig.replace_defaults),
-    },
-    terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
-    snap_cleanup: appState.snapCleanup,
-    apply_system_tweaks: appState.applySystemTweaks,
-    system_tweaks: appState.systemTweaks,
+    ...buildProfilePayload(),
     user_configs: appState.userConfigs,
-    post_action: appState.postAction,
-    power_only_on_success: appState.powerOnlyOnSuccess,
+    cart_step_ids: Array.from(appState.cartIds),
   });
+
+  const pruneCartAgainstDiff = (diff, removeApplied = false) => {
+    if (!diff || !diff.step_statuses) return;
+    const validStatuses = diff.step_statuses;
+    for (const cid of Array.from(appState.cartIds)) {
+      const st = validStatuses[cid];
+      if (!st || (removeApplied && st.status === "applied")) {
+        appState.cartIds.delete(cid);
+      }
+    }
+  };
+
+  const saveProfileNow = async () => {
+    if (!appState.data) return null;
+    if (appState.profileSaveTimer) {
+      clearTimeout(appState.profileSaveTimer);
+      appState.profileSaveTimer = null;
+    }
+    const pill = $("profileSavePill");
+    if (pill) {
+      pill.textContent = "Saving…";
+      pill.classList.remove("hidden", "pill-green");
+      pill.classList.add("pill-muted");
+    }
+    try {
+      const res = await api("/api/profile", "POST", buildProfilePayload());
+      if (res.profile) appState.data.profile = res.profile;
+      appState.data.profile_exists = true;
+      if (res.profile_diff) {
+        appState.profileDiff = res.profile_diff;
+        pruneCartAgainstDiff(res.profile_diff);
+      }
+      if (pill) {
+        pill.textContent = "✓ Profile saved";
+        pill.classList.remove("hidden", "pill-muted");
+        pill.classList.add("pill-green");
+      }
+      renderProfileDiffBanner();
+      renderSystemTweaks();
+      renderDockConfig();
+      renderCatalog();
+      updateCounters();
+      if (appState.step === 3 && !appState.job.running && !appState.viewingFinishedRun) {
+        refreshPlan();
+      }
+      return res;
+    } catch (err) {
+      if (pill) {
+        pill.textContent = "Save failed";
+        pill.classList.remove("hidden", "pill-green");
+        pill.classList.add("pill-red");
+      }
+      return null;
+    }
+  };
+
+  const scheduleProfileSave = () => {
+    if (!appState.data) return;
+    if (appState.profileSaveTimer) clearTimeout(appState.profileSaveTimer);
+    appState.profileSaveTimer = setTimeout(() => {
+      appState.profileSaveTimer = null;
+      saveProfileNow();
+    }, 240);
+  };
+
+  const markProfileChanged = (queueStepIds = [], unqueueStepIds = []) => {
+    for (const id of queueStepIds || []) {
+      if (id) appState.cartIds.add(id);
+    }
+    for (const id of unqueueStepIds || []) {
+      if (id) appState.cartIds.delete(id);
+    }
+    updateCounters();
+    scheduleProfileSave();
+  };
+
+  const hydrateFromProfile = (prof) => {
+    if (!prof || typeof prof !== "object" || !appState.data) return;
+    const osKey = appState.data.system?.os || "linux";
+    const osPrefix = osKey === "windows" ? "win_" : (osKey === "macos" ? "mac_" : "lin_");
+    const validIds = new Set((appState.data.catalog || []).map((i) => i.id));
+    const mapId = (raw) => {
+      const s = String(raw || "").trim();
+      if (!s) return null;
+      if (validIds.has(s)) return s;
+      const mapped = osPrefix + s.replace(/^(win|lin|mac)_/, "");
+      return validIds.has(mapped) ? mapped : null;
+    };
+
+    const rawSel = Array.isArray(prof.selected_apps) ? prof.selected_apps : (prof.selected_ids || []);
+    appState.selectedIds = new Set(rawSel.map(mapId).filter(Boolean));
+
+    const dc = prof.dock_config && typeof prof.dock_config === "object" ? prof.dock_config : {};
+    const rawPins = [
+      ...(Array.isArray(prof.pinned_apps) ? prof.pinned_apps : []),
+      ...(Array.isArray(prof.pinned_ids) ? prof.pinned_ids : []),
+      ...(Array.isArray(dc.add_catalog_ids) ? dc.add_catalog_ids : []),
+    ];
+    appState.pinnedIds = new Set(rawPins.map(mapId).filter(Boolean));
+
+    const remByOs = dc.remove_items_by_os && typeof dc.remove_items_by_os === "object" ? dc.remove_items_by_os[osKey] : null;
+    const addByOs = dc.add_paths_by_os && typeof dc.add_paths_by_os === "object" ? dc.add_paths_by_os[osKey] : null;
+    appState.dockConfig.enabled = Boolean(dc.enabled);
+    appState.dockConfig.add_terminal = dc.add_terminal != null ? Boolean(dc.add_terminal) : true;
+    appState.dockConfig.replace_defaults = Boolean(dc.replace_defaults);
+    appState.dockConfig.remove_items = new Set((Array.isArray(remByOs) ? remByOs : (Array.isArray(dc.remove_items) ? dc.remove_items : [])).map(String));
+    appState.dockConfig.add_paths = new Set((Array.isArray(addByOs) ? addByOs : (Array.isArray(dc.add_paths) ? dc.add_paths : [])).map(String));
+
+    appState.terminalDefaultDir = typeof prof.terminal_default_dir === "string" ? prof.terminal_default_dir : "";
+    if (prof.snap_cleanup && typeof prof.snap_cleanup === "object") {
+      Object.assign(appState.snapCleanup, prof.snap_cleanup);
+    }
+    if (typeof prof.apply_system_tweaks === "boolean") {
+      appState.applySystemTweaks = prof.apply_system_tweaks;
+    }
+    if (prof.system_tweaks && typeof prof.system_tweaks === "object") {
+      const validTweaks = new Set((appState.data.os_tweaks || []).map((t) => t.id));
+      for (const [k, v] of Object.entries(prof.system_tweaks)) {
+        if (validTweaks.has(k)) appState.systemTweaks[k] = Boolean(v);
+      }
+    }
+
+    const existingUsers = new Set((appState.data.users || []).map((u) => u.username));
+    appState.importedMissingUsers = [];
+    const profUsers = prof.users && typeof prof.users === "object" ? prof.users : {};
+    for (const [uname, ucfg] of Object.entries(profUsers)) {
+      if (!ucfg || typeof ucfg !== "object") continue;
+      const norm = {
+        username: uname,
+        display_name: ucfg.display_name || uname,
+        is_admin: Boolean(ucfg.is_admin),
+        tasks: Array.isArray(ucfg.tasks) ? [...ucfg.tasks] : [],
+        privacy_options: Array.isArray(ucfg.privacy_options) ? [...ucfg.privacy_options] : [],
+        avatar_path: ucfg.avatar_path || ucfg.avatar_asset || "",
+        wallpaper_path: ucfg.wallpaper_path || ucfg.wallpaper_asset || "",
+        git_name: ucfg.git_name || "",
+        git_email: ucfg.git_email || "",
+        tweak_overrides: { ...(ucfg.tweak_overrides || {}) },
+      };
+      if (existingUsers.has(uname)) {
+        appState.userConfigs[uname] = norm;
+      } else {
+        appState.importedMissingUsers.push(norm);
+      }
+    }
+    syncUserConfigDefaults(appState.data.users || [], appState.data.user_tasks || []);
+
+    if (["none", "standby", "shutdown"].includes(prof.post_action)) appState.postAction = prof.post_action;
+    if (typeof prof.power_only_on_success === "boolean") appState.powerOnlyOnSuccess = prof.power_only_on_success;
+    appState.activePreset = "custom";
+  };
+
+  const renderProfileDiffBanner = () => {
+    const banner = $("profileDiffBanner");
+    if (!banner) return;
+    const diff = appState.profileDiff;
+    const pending = (diff && Array.isArray(diff.pending_items)) ? diff.pending_items : [];
+    const unQueued = pending.filter((item) => !appState.cartIds.has(item.id));
+    const missingUsers = (diff && Array.isArray(diff.missing_users)) ? diff.missing_users : [];
+
+    if ((!unQueued.length && !missingUsers.length) || appState.diffBannerDismissed) {
+      banner.classList.add("hidden");
+      return;
+    }
+
+    banner.classList.remove("hidden");
+    const parts = [];
+    if (unQueued.length) parts.push(`${unQueued.length} setting${unQueued.length === 1 ? "" : "s"} not yet applied`);
+    if (missingUsers.length) parts.push(`${missingUsers.length} profile user${missingUsers.length === 1 ? "" : "s"} not created yet`);
+    $("profileDiffTitle").textContent = `⚡ Profile Diff: ${parts.join(" · ")}`;
+
+    const preview = unQueued
+      .slice(0, 4)
+      .map((d) => `${d.title}${d.detail ? ` (${d.detail})` : ""}`)
+      .join(" · ");
+    const more = unQueued.length > 4 ? ` · +${unQueued.length - 4} more` : "";
+    $("profileDiffSummary").textContent = unQueued.length
+      ? `${preview}${more}`
+      : `Go to Step 2 to create missing account(s) from your saved profile: ${missingUsers.map((u) => u.username).join(", ")}.`;
+
+    const addAllBtn = $("btnAddAllDiffs");
+    if (addAllBtn) {
+      addAllBtn.classList.toggle("hidden", unQueued.length === 0);
+      addAllBtn.textContent = `+ Add All ${unQueued.length} Diff${unQueued.length === 1 ? "" : "s"} to Queue`;
+    }
+    const togBtn = $("btnToggleDiffDetails");
+    if (togBtn) {
+      togBtn.classList.toggle("hidden", unQueued.length === 0);
+      togBtn.textContent = appState.diffDetailsOpen ? "Hide Diffs" : "Show Diffs";
+    }
+
+    const listEl = $("profileDiffList");
+    if (listEl) {
+      listEl.classList.toggle("hidden", !appState.diffDetailsOpen || unQueued.length === 0);
+      if (appState.diffDetailsOpen && unQueued.length) {
+        listEl.innerHTML = unQueued
+          .map(
+            (d) => `
+            <div class="profile-diff-row">
+              <div class="profile-diff-row-info">
+                <strong>${esc(d.title)}</strong>
+                <span class="pill pill-muted">${esc(d.target || "System")}</span>
+                ${d.detail ? `<span class="muted">${esc(d.detail)}</span>` : ""}
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" data-diff-add="${esc(d.id)}">+ Add to Queue</button>
+            </div>`
+          )
+          .join("");
+        listEl.querySelectorAll("[data-diff-add]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            appState.cartIds.add(btn.dataset.diffAdd);
+            renderProfileDiffBanner();
+            renderSystemTweaks();
+            renderDockConfig();
+            renderCatalog();
+            updateCounters();
+            if (appState.step === 3 && !appState.job.running) refreshPlan();
+          });
+        });
+      }
+    }
+  };
 
   const initSystemTweaksDefaults = (tweaks) => {
     for (const tw of tweaks || []) {
@@ -201,6 +477,15 @@
     if (!silent) {
       const names = { ai_dev: "AI / Python Dev", desktop: "Day-to-Day Desktop", recommended: "Missing Recommended", none: "Cleared" };
       toast(`Preset applied: ${names[preset] || preset}`);
+      const q = Array.from(appState.selectedIds);
+      if (appState.applySystemTweaks) q.push("apply_system_tweaks");
+      if (appState.snapCleanup.enabled) {
+        q.push("snap_purge_all");
+        if (appState.snapCleanup.install_deb_firefox_first) q.push("snap_pre_firefox");
+        if (appState.snapCleanup.backup_user_data) q.push("snap_backup");
+      }
+      if (preset === "none") appState.cartIds.clear();
+      markProfileChanged(q);
     }
   };
 
@@ -546,16 +831,26 @@
     $("chkSnapEnable")?.addEventListener("change", (e) => {
       appState.snapCleanup.enabled = e.target.checked;
       renderSnapSection();
-      updateCounters();
+      if (e.target.checked) {
+        const ids = ["snap_purge_all"];
+        if (appState.snapCleanup.install_deb_firefox_first) ids.push("snap_pre_firefox");
+        if (appState.snapCleanup.backup_user_data) ids.push("snap_backup");
+        markProfileChanged(ids);
+      } else {
+        markProfileChanged([], ["snap_purge_all", "snap_pre_firefox", "snap_backup"]);
+      }
     });
     $("chkSnapFirefox")?.addEventListener("change", (e) => {
       appState.snapCleanup.install_deb_firefox_first = e.target.checked;
+      markProfileChanged(e.target.checked && appState.snapCleanup.enabled ? ["snap_pre_firefox"] : [], e.target.checked ? [] : ["snap_pre_firefox"]);
     });
     $("chkSnapBackup")?.addEventListener("change", (e) => {
       appState.snapCleanup.backup_user_data = e.target.checked;
+      markProfileChanged(e.target.checked && appState.snapCleanup.enabled ? ["snap_backup"] : [], e.target.checked ? [] : ["snap_backup"]);
     });
     $("chkSnapDeleteUser")?.addEventListener("change", (e) => {
       appState.snapCleanup.delete_user_data = e.target.checked;
+      markProfileChanged(appState.snapCleanup.enabled ? ["snap_purge_all"] : []);
     });
   };
 
@@ -609,6 +904,15 @@
                       ? `<span class="pill pill-green">✓ ${esc(i.status_detail || "Installed")}</span>`
                       : `<span class="pill pill-muted">${esc(i.status_detail || "Not installed")}</span>`
                   }
+                  ${
+                    checked && appState.cartIds.has(i.id)
+                      ? `<span class="pill pill-accent">🛒 Queued</span>`
+                      : checked && !i.installed
+                      ? `<span class="pill pill-amber">⚡ In Profile</span>`
+                      : checked && i.installed
+                      ? `<span class="pill pill-green">In Profile</span>`
+                      : ""
+                  }
                   ${i.recommended ? `<span class="pill pill-accent">Recommended</span>` : ""}
                   ${i.est_mb > 0 ? `<span class="pill pill-muted">~${formatMB(i.est_mb)}</span>` : ""}
                   ${i.reboot_hint ? `<span class="pill pill-amber">Reboot advised</span>` : ""}
@@ -651,7 +955,7 @@
         }
         renderCatalog();
         renderDockConfig();
-        updateCounters();
+        markProfileChanged(hasActiveDockOps() ? ["pin_apps_dock"] : [], hasActiveDockOps() ? [] : ["pin_apps_dock"]);
       });
     });
 
@@ -663,10 +967,10 @@
         if (e.target !== cb) cb.checked = !cb.checked;
         if (cb.checked) appState.selectedIds.add(id);
         else appState.selectedIds.delete(id);
-        card.classList.toggle("selected", cb.checked);
         appState.activePreset = "custom";
+        markProfileChanged(cb.checked ? [id] : [], cb.checked ? [] : [id]);
+        renderCatalog();
         renderDockConfig();
-        updateCounters();
       });
     });
 
@@ -674,19 +978,30 @@
       btn.addEventListener("click", () => {
         const cat = btn.dataset.cat;
         const act = btn.dataset.catAction;
+        const added = [];
+        const removed = [];
         for (const item of items) {
           if (item.category !== cat) continue;
-          if (act === "all") appState.selectedIds.add(item.id);
-          else if (act === "none") appState.selectedIds.delete(item.id);
-          else if (act === "recommended") {
-            if (item.recommended && !item.installed) appState.selectedIds.add(item.id);
-            else appState.selectedIds.delete(item.id);
+          if (act === "all") {
+            appState.selectedIds.add(item.id);
+            if (!item.installed) added.push(item.id);
+          } else if (act === "none") {
+            appState.selectedIds.delete(item.id);
+            removed.push(item.id);
+          } else if (act === "recommended") {
+            if (item.recommended && !item.installed) {
+              appState.selectedIds.add(item.id);
+              added.push(item.id);
+            } else {
+              appState.selectedIds.delete(item.id);
+              removed.push(item.id);
+            }
           }
         }
         appState.activePreset = "custom";
         renderCatalog();
         renderDockConfig();
-        updateCounters();
+        markProfileChanged(added, removed);
       });
     });
   };
@@ -729,31 +1044,61 @@
       })
       .join("");
 
+    const twStatus = appState.profileDiff?.step_statuses?.apply_system_tweaks;
+    const twBadgeHtml = appState.applySystemTweaks && twStatus
+      ? twStatus.status === "applied"
+        ? `<span class="pill pill-green" style="margin-left:6px;">✓ In Sync</span>`
+        : appState.cartIds.has("apply_system_tweaks")
+        ? `<span class="pill pill-accent" style="margin-left:6px;">🛒 Queued</span>`
+        : `<button type="button" class="btn btn-ghost btn-sm" id="btnQueueSysTweaks" style="margin-left:6px;" title="${esc(twStatus.detail || "Pending diff")}">⚡ + Queue</button>`
+      : "";
+
     sec.innerHTML = `
       <div class="card-header" style="margin-bottom:4px;">
         <div>
-          <h2>OS-Specific Tweaks (System-Wide Defaults)</h2>
-          <p class="muted">Applied system-wide for all existing and future users. Individual users can override any tweak in Step 2, and all settings are included in Export JSON.</p>
+          <h2>OS-Specific Tweaks (System-Wide Defaults) ${twBadgeHtml}</h2>
+          <p class="muted">Applied system-wide for all existing and future users. Individual users can override any tweak in Step 2; auto-saved to your profile folder.</p>
         </div>
         <label class="toggle-inline" style="font-weight:700; color:var(--text);">
           <input type="checkbox" id="chkApplySysTweaks" ${appState.applySystemTweaks ? "checked" : ""} />
-          <span>Apply system-wide tweaks</span>
+          <span>Save &amp; manage system-wide tweaks</span>
         </label>
       </div>
       <div class="tweaks-grid ${appState.applySystemTweaks ? "" : "hidden"}">${cardsHtml}</div>
     `;
 
+    $("btnQueueSysTweaks")?.addEventListener("click", () => {
+      appState.cartIds.add("apply_system_tweaks");
+      if (appState.systemTweaks.default_browser_firefox) appState.cartIds.add("set_default_browser_firefox");
+      renderSystemTweaks();
+      renderProfileDiffBanner();
+      updateCounters();
+    });
+
     $("chkApplySysTweaks")?.addEventListener("change", (e) => {
       appState.applySystemTweaks = e.target.checked;
       renderSystemTweaks();
-      updateCounters();
+      if (e.target.checked) {
+        const q = ["apply_system_tweaks"];
+        if (appState.systemTweaks.default_browser_firefox) q.push("set_default_browser_firefox");
+        markProfileChanged(q);
+      } else {
+        markProfileChanged([], ["apply_system_tweaks", "set_default_browser_firefox"]);
+      }
     });
 
     sec.querySelectorAll("[data-sys-tweak]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        appState.systemTweaks[btn.dataset.sysTweak] = btn.dataset.val === "enable";
+        const tid = btn.dataset.sysTweak;
+        const on = btn.dataset.val === "enable";
+        appState.systemTweaks[tid] = on;
         renderSystemTweaks();
         renderUsers();
+        if (tid === "default_browser_firefox") {
+          markProfileChanged(on && appState.applySystemTweaks ? ["set_default_browser_firefox"] : [], on ? [] : ["set_default_browser_firefox"]);
+        } else {
+          markProfileChanged(appState.applySystemTweaks ? ["apply_system_tweaks"] : []);
+        }
       });
     });
   };
@@ -846,15 +1191,24 @@
           .join("")
       : `<div class="muted" style="font-size:12.5px;">No apps match "${esc(dc.search)}".</div>`;
 
+    const dockStatus = appState.profileDiff?.step_statuses?.pin_apps_dock;
+    const dockBadgeHtml = hasActiveDockOps() && dockStatus
+      ? dockStatus.status === "applied"
+        ? `<span class="pill pill-green" style="margin-left:6px;">✓ In Sync</span>`
+        : appState.cartIds.has("pin_apps_dock")
+        ? `<span class="pill pill-accent" style="margin-left:6px;">🛒 Queued</span>`
+        : `<button type="button" class="btn btn-ghost btn-sm" id="btnQueueDockNow" style="margin-left:6px;" title="${esc(dockStatus.detail || "Pending diff")}">⚡ + Queue</button>`
+      : "";
+
     sec.innerHTML = `
       <div class="card-header" style="margin-bottom:4px;">
         <div>
-          <h2>📌 ${esc(dockLabel)} Configuration <span class="pill pill-accent" style="margin-left:6px;">All Users</span></h2>
-          <p class="muted">Remove unwanted default ${esc(dockLabel)} items and pin Terminal or installed/selected apps (Firefox, VS Code, etc.) for all existing and newly created users. Included in Export JSON.</p>
+          <h2>📌 ${esc(dockLabel)} Configuration <span class="pill pill-accent" style="margin-left:6px;">All Users</span> ${dockBadgeHtml}</h2>
+          <p class="muted">Remove unwanted default ${esc(dockLabel)} items and pin Terminal or installed/selected apps (Firefox, VS Code, etc.) for all existing and newly created users. Auto-saved to your profile folder.</p>
         </div>
         <label class="toggle-inline" style="font-weight:700; color:var(--text);">
           <input type="checkbox" id="chkApplyDockConfig" ${dc.enabled ? "checked" : ""} />
-          <span>Apply ${esc(dockLabel)} changes</span>
+          <span>Manage ${esc(dockLabel)} in profile</span>
         </label>
       </div>
       <div class="dock-panels ${dc.enabled ? "" : "hidden"}">
@@ -872,15 +1226,26 @@
       </div>
     `;
 
+    const syncDockChanged = () => {
+      renderDockConfig();
+      markProfileChanged(hasActiveDockOps() ? ["pin_apps_dock"] : [], hasActiveDockOps() ? [] : ["pin_apps_dock"]);
+    };
+
+    $("btnQueueDockNow")?.addEventListener("click", () => {
+      appState.cartIds.add("pin_apps_dock");
+      renderDockConfig();
+      renderProfileDiffBanner();
+      updateCounters();
+    });
+
     $("chkApplyDockConfig")?.addEventListener("change", (e) => {
       appState.dockConfig.enabled = e.target.checked;
-      renderDockConfig();
-      updateCounters();
+      syncDockChanged();
     });
 
     $("chkDockReplaceDefaults")?.addEventListener("change", (e) => {
       appState.dockConfig.replace_defaults = e.target.checked;
-      updateCounters();
+      syncDockChanged();
     });
 
     $("btnDockRemBloat")?.addEventListener("click", () => {
@@ -888,21 +1253,18 @@
         if (item.is_bloat) appState.dockConfig.remove_items.add(item.id);
       }
       appState.dockConfig.enabled = true;
-      renderDockConfig();
-      updateCounters();
+      syncDockChanged();
     });
 
     $("btnDockRemAll")?.addEventListener("click", () => {
       for (const item of removable) appState.dockConfig.remove_items.add(item.id);
       appState.dockConfig.enabled = true;
-      renderDockConfig();
-      updateCounters();
+      syncDockChanged();
     });
 
     $("btnDockRemClear")?.addEventListener("click", () => {
       appState.dockConfig.remove_items.clear();
-      renderDockConfig();
-      updateCounters();
+      syncDockChanged();
     });
 
     $("btnDockAddClear")?.addEventListener("click", () => {
@@ -910,8 +1272,7 @@
       appState.dockConfig.add_paths.clear();
       appState.pinnedIds.clear();
       renderCatalog();
-      renderDockConfig();
-      updateCounters();
+      syncDockChanged();
     });
 
     $("inputDockAddSearch")?.addEventListener("input", (e) => {
@@ -930,8 +1291,7 @@
         const id = btn.dataset.dockRem;
         if (appState.dockConfig.remove_items.has(id)) appState.dockConfig.remove_items.delete(id);
         else appState.dockConfig.remove_items.add(id);
-        renderDockConfig();
-        updateCounters();
+        syncDockChanged();
       });
     });
 
@@ -950,8 +1310,7 @@
           if (appState.dockConfig.add_paths.has(path)) appState.dockConfig.add_paths.delete(path);
           else appState.dockConfig.add_paths.add(path);
         }
-        renderDockConfig();
-        updateCounters();
+        syncDockChanged();
       });
     });
   };
@@ -1021,9 +1380,24 @@
             git_email: bp.git_email || "",
             tweak_overrides: { ...(bp.tweak_overrides || {}) },
           };
+          appState.importedMissingUsers.splice(idx, 1);
+          const restoredIds = [];
+          for (const tid of appState.userConfigs[bp.username].tasks) restoredIds.push(userStepId(bp.username, tid));
+          if (appState.userConfigs[bp.username].privacy_options.length) restoredIds.push(userStepId(bp.username, "privacy"));
+          if ((appState.userConfigs[bp.username].avatar_path || "").trim()) restoredIds.push(userStepId(bp.username, "avatar"));
+          if ((appState.userConfigs[bp.username].wallpaper_path || "").trim()) restoredIds.push(userStepId(bp.username, "wallpaper"));
+          if ((appState.userConfigs[bp.username].git_name || "").trim() || (appState.userConfigs[bp.username].git_email || "").trim()) restoredIds.push(userStepId(bp.username, "git"));
+          if (Object.values(appState.userConfigs[bp.username].tweak_overrides || {}).some((v) => v === "enable" || v === "disable")) restoredIds.push(userStepId(bp.username, "overrides"));
+          for (const sid of restoredIds) appState.cartIds.add(sid);
+          if (res.profile_diff) {
+            appState.profileDiff = res.profile_diff;
+            appState.diffBannerDismissed = false;
+          }
           syncUserConfigDefaults(res.users, appState.data.user_tasks || []);
           renderUsers();
+          renderProfileDiffBanner();
           updateCounters();
+          saveProfileNow();
           toast(`Created and restored settings for "${bp.username}"`);
           setImmediateStatus("ok", `Created user "${bp.username}" & queued saved settings`);
         } catch (err) {
@@ -1040,6 +1414,7 @@
         const idx = Number(btn.dataset.impDismiss);
         appState.importedMissingUsers.splice(idx, 1);
         renderImportedMissingUsers();
+        scheduleProfileSave();
       });
     });
   };
@@ -1384,7 +1759,8 @@
         const arr = appState.userConfigs[uname].tasks;
         if (cb.checked && !arr.includes(tid)) arr.push(tid);
         if (!cb.checked) appState.userConfigs[uname].tasks = arr.filter((x) => x !== tid);
-        updateCounters();
+        const sid = userStepId(uname, tid);
+        markProfileChanged(cb.checked ? [sid] : [], cb.checked ? [] : [sid]);
       });
     });
 
@@ -1398,7 +1774,9 @@
         const arr = appState.userConfigs[uname].privacy_options;
         if (cb.checked && !arr.includes(pid)) arr.push(pid);
         if (!cb.checked) appState.userConfigs[uname].privacy_options = arr.filter((x) => x !== pid);
-        updateCounters();
+        const hasPriv = appState.userConfigs[uname].privacy_options.length > 0;
+        const sid = userStepId(uname, "privacy");
+        markProfileChanged(hasPriv ? [sid] : [], hasPriv ? [] : [sid]);
       });
     });
 
@@ -1409,7 +1787,8 @@
         if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], privacy_options: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
         appState.userConfigs[uname].privacy_options = [...allIds];
         renderUsers();
-        updateCounters();
+        const sid = userStepId(uname, "privacy");
+        markProfileChanged(allIds.length ? [sid] : [], allIds.length ? [] : [sid]);
         toast(`Selected all ${allIds.length} privacy-hardening options for "${uname}"`);
       });
     });
@@ -1428,9 +1807,12 @@
         btn.textContent = "Applying…";
         try {
           const res = await api("/api/users/apply-privacy", "POST", { username: uname, privacy_options: opts });
-          if (appState.userConfigs[uname]) appState.userConfigs[uname].privacy_options = [];
+          appState.cartIds.delete(userStepId(uname, "privacy"));
+          if (res.profile_diff) appState.profileDiff = res.profile_diff;
           renderUsers();
+          renderProfileDiffBanner();
           updateCounters();
+          scheduleProfileSave();
           toast(res.message || `Privacy options applied for "${uname}"`);
           setImmediateStatus("ok", res.message || `Privacy options applied for "${uname}"`);
         } catch (err) {
@@ -1448,14 +1830,30 @@
         const uname = inp.dataset.wallpaperUser;
         if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", tweak_overrides: {} };
         appState.userConfigs[uname].wallpaper_path = inp.value;
-        updateCounters();
+        const sid = userStepId(uname, "wallpaper");
+        const hasVal = Boolean(inp.value.trim());
+        markProfileChanged(hasVal ? [sid] : [], hasVal ? [] : [sid]);
+      });
+      inp.addEventListener("change", async () => {
+        const uname = inp.dataset.wallpaperUser;
+        const val = (inp.value || "").trim();
+        if (!val || val.startsWith("assets/")) return;
+        try {
+          const res = await api("/api/profile/import-asset", "POST", { kind: "wallpaper", username: uname, source_path: val });
+          if (res && res.asset_rel && appState.userConfigs[uname]) {
+            appState.userConfigs[uname].wallpaper_path = res.asset_rel;
+            renderUsers();
+            scheduleProfileSave();
+            toast(`Copied wallpaper into profile folder (${res.asset_rel})`);
+          }
+        } catch {}
       });
     });
 
     container.querySelectorAll("[data-apply-wp]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const uname = btn.dataset.applyWp;
-        const wpath = (appState.userConfigs[uname]?.wallpaper_path || "").trim();
+        let wpath = (appState.userConfigs[uname]?.wallpaper_path || "").trim();
         if (!wpath) {
           toast("Enter a local image file path first", "err");
           return;
@@ -1463,10 +1861,22 @@
         btn.disabled = true;
         btn.textContent = "Applying…";
         try {
+          if (!wpath.startsWith("assets/")) {
+            try {
+              const imp = await api("/api/profile/import-asset", "POST", { kind: "wallpaper", username: uname, source_path: wpath });
+              if (imp && imp.asset_rel) {
+                wpath = imp.asset_rel;
+                if (appState.userConfigs[uname]) appState.userConfigs[uname].wallpaper_path = wpath;
+              }
+            } catch {}
+          }
           const res = await api("/api/users/set-wallpaper", "POST", { username: uname, wallpaper_path: wpath });
-          if (appState.userConfigs[uname]) appState.userConfigs[uname].wallpaper_path = "";
+          appState.cartIds.delete(userStepId(uname, "wallpaper"));
+          if (res.profile_diff) appState.profileDiff = res.profile_diff;
           renderUsers();
+          renderProfileDiffBanner();
           updateCounters();
+          scheduleProfileSave();
           toast(res.message || `Wallpaper applied for "${uname}"`);
           setImmediateStatus("ok", res.message || `Wallpaper applied for "${uname}"`);
         } catch (err) {
@@ -1474,7 +1884,7 @@
           setImmediateStatus("err", `Wallpaper for "${uname}": ${err.message}`);
         } finally {
           btn.disabled = false;
-          btn.textContent = "Apply Now";
+          btn.textContent = "Apply";
         }
       });
     });
@@ -1490,7 +1900,9 @@
         if (val === "inherit") delete appState.userConfigs[uname].tweak_overrides[ovId];
         else appState.userConfigs[uname].tweak_overrides[ovId] = val;
         renderUsers();
-        updateCounters();
+        const hasOv = Object.values(appState.userConfigs[uname].tweak_overrides || {}).some((v) => v === "enable" || v === "disable");
+        const sid = userStepId(uname, "overrides");
+        markProfileChanged(hasOv ? [sid] : [], hasOv ? [] : [sid]);
       });
     });
 
@@ -1516,12 +1928,18 @@
     });
 
     // Bind Git Identity inputs
+    const syncGitChanged = (uname) => {
+      const c = appState.userConfigs[uname] || {};
+      const hasGit = Boolean((c.git_name || "").trim() || (c.git_email || "").trim());
+      const sid = userStepId(uname, "git");
+      markProfileChanged(hasGit ? [sid] : [], hasGit ? [] : [sid]);
+    };
     container.querySelectorAll("[data-git-name]").forEach((inp) => {
       inp.addEventListener("input", () => {
         const uname = inp.dataset.gitName;
         if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
         appState.userConfigs[uname].git_name = inp.value;
-        updateCounters();
+        syncGitChanged(uname);
       });
     });
     container.querySelectorAll("[data-git-email]").forEach((inp) => {
@@ -1529,7 +1947,7 @@
         const uname = inp.dataset.gitEmail;
         if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
         appState.userConfigs[uname].git_email = inp.value;
-        updateCounters();
+        syncGitChanged(uname);
       });
     });
 
@@ -1586,14 +2004,30 @@
         const uname = inp.dataset.avatarUser;
         if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
         appState.userConfigs[uname].avatar_path = inp.value;
-        updateCounters();
+        const sid = userStepId(uname, "avatar");
+        const hasVal = Boolean(inp.value.trim());
+        markProfileChanged(hasVal ? [sid] : [], hasVal ? [] : [sid]);
+      });
+      inp.addEventListener("change", async () => {
+        const uname = inp.dataset.avatarUser;
+        const val = (inp.value || "").trim();
+        if (!val || val.startsWith("assets/")) return;
+        try {
+          const res = await api("/api/profile/import-asset", "POST", { kind: "avatar", username: uname, source_path: val });
+          if (res && res.asset_rel && appState.userConfigs[uname]) {
+            appState.userConfigs[uname].avatar_path = res.asset_rel;
+            renderUsers();
+            scheduleProfileSave();
+            toast(`Copied user picture into profile folder (${res.asset_rel})`);
+          }
+        } catch {}
       });
     });
 
     container.querySelectorAll("[data-apply-av]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const uname = btn.dataset.applyAv;
-        const apath = (appState.userConfigs[uname]?.avatar_path || "").trim();
+        let apath = (appState.userConfigs[uname]?.avatar_path || "").trim();
         if (!apath) {
           toast("Select or enter a local image file path first", "err");
           return;
@@ -1601,11 +2035,23 @@
         btn.disabled = true;
         btn.textContent = "Applying…";
         try {
+          if (!apath.startsWith("assets/")) {
+            try {
+              const imp = await api("/api/profile/import-asset", "POST", { kind: "avatar", username: uname, source_path: apath });
+              if (imp && imp.asset_rel) {
+                apath = imp.asset_rel;
+                if (appState.userConfigs[uname]) appState.userConfigs[uname].avatar_path = apath;
+              }
+            } catch {}
+          }
           const res = await api("/api/users/set-avatar", "POST", { username: uname, avatar_path: apath });
           if (res.users) appState.data.users = res.users;
-          if (appState.userConfigs[uname]) appState.userConfigs[uname].avatar_path = "";
+          appState.cartIds.delete(userStepId(uname, "avatar"));
+          if (res.profile_diff) appState.profileDiff = res.profile_diff;
           renderUsers();
+          renderProfileDiffBanner();
           updateCounters();
+          scheduleProfileSave();
           toast(res.message || `User picture updated for "${uname}"`);
           setImmediateStatus("ok", res.message || `User picture updated for "${uname}"`);
         } catch (err) {
@@ -1636,8 +2082,13 @@
           const res = await api("/api/users/delete", "POST", { username: uname });
           appState.data.users = res.users;
           delete appState.userConfigs[uname];
+          const prefix = `user_${osStepPrefix()}_${uname}_`;
+          for (const cid of Array.from(appState.cartIds)) {
+            if (cid.startsWith(prefix)) appState.cartIds.delete(cid);
+          }
           renderUsers();
           updateCounters();
+          saveProfileNow();
           toast(`Deleted user "${uname}"`);
           setImmediateStatus("ok", `Deleted user "${uname}"`);
         } catch (err) {
@@ -1665,86 +2116,27 @@
     }
   };
 
-  const unqueueStepState = (step) => {
-    if (!step) return;
-    const meta = step.remove_meta || {};
-    const kind = meta.kind || "";
-    const uname = meta.username || "";
-
-    if (kind === "snap_cleanup") {
-      appState.snapCleanup.enabled = false;
-    } else if (kind === "snap_pre_firefox") {
-      appState.snapCleanup.install_deb_firefox_first = false;
-    } else if (kind === "snap_backup") {
-      appState.snapCleanup.backup_user_data = false;
-    } else if (kind === "system_tweaks") {
-      appState.applySystemTweaks = false;
-    } else if (kind === "catalog") {
-      appState.selectedIds.delete(meta.id || step.id);
-      appState.activePreset = "custom";
-    } else if (kind === "dock_config") {
-      appState.dockConfig.enabled = false;
-      appState.dockConfig.add_terminal = false;
-      appState.dockConfig.remove_items.clear();
-      appState.dockConfig.add_paths.clear();
-      appState.dockConfig.replace_defaults = false;
-      appState.pinnedIds.clear();
-      if (appState.systemTweaks && "pin_terminal_dock" in appState.systemTweaks) {
-        appState.systemTweaks.pin_terminal_dock = false;
-      }
-    } else if (kind === "terminal_default_dir") {
-      appState.terminalDefaultDir = "";
-      if ($("inputTerminalDefaultDir")) $("inputTerminalDefaultDir").value = "";
-    } else if (kind === "default_browser_firefox") {
-      if (appState.systemTweaks) appState.systemTweaks.default_browser_firefox = false;
-    } else if (kind === "user_all" && uname && appState.userConfigs[uname]) {
-      appState.userConfigs[uname].tasks = [];
-      appState.userConfigs[uname].privacy_options = [];
-      appState.userConfigs[uname].avatar_path = "";
-      appState.userConfigs[uname].wallpaper_path = "";
-      appState.userConfigs[uname].git_name = "";
-      appState.userConfigs[uname].git_email = "";
-      appState.userConfigs[uname].tweak_overrides = {};
-    } else if (kind === "user_task" && uname && appState.userConfigs[uname]) {
-      appState.userConfigs[uname].tasks = (appState.userConfigs[uname].tasks || []).filter((t) => t !== meta.task);
-    } else if (kind === "user_privacy" && uname && appState.userConfigs[uname]) {
-      appState.userConfigs[uname].privacy_options = [];
-    } else if (kind === "user_git" && uname && appState.userConfigs[uname]) {
-      appState.userConfigs[uname].git_name = "";
-      appState.userConfigs[uname].git_email = "";
-    } else if (kind === "user_avatar" && uname && appState.userConfigs[uname]) {
-      appState.userConfigs[uname].avatar_path = "";
-    } else if (kind === "user_wallpaper" && uname && appState.userConfigs[uname]) {
-      appState.userConfigs[uname].wallpaper_path = "";
-    } else if (kind === "user_overrides" && uname && appState.userConfigs[uname]) {
-      appState.userConfigs[uname].tweak_overrides = {};
-    } else if (appState.selectedIds.has(step.id)) {
-      appState.selectedIds.delete(step.id);
-    }
-  };
-
   const clearCompletedStepsFromQueue = (steps) => {
     let cleared = 0;
     for (const s of steps || []) {
-      if (s && s.status === "done") {
-        unqueueStepState(s);
-        cleared += 1;
+      if (s && s.status === "done" && s.id) {
+        if (appState.cartIds.delete(s.id)) cleared += 1;
       }
     }
     return cleared;
   };
 
   const removePlanStep = (step) => {
-    if (!step) return;
-    unqueueStepState(step);
-    renderSnapSection();
+    if (!step || !step.id) return;
+    // Remove ONLY from this run's To-Do Queue (cart), keeping the setting saved in the profile
+    appState.cartIds.delete(step.id);
+    renderProfileDiffBanner();
     renderSystemTweaks();
     renderDockConfig();
     renderCatalog();
-    renderUsers();
     updateCounters();
     refreshPlan();
-    toast(`Removed "${step.title}" from queue`);
+    toast(`Removed "${step.title}" from queue (still saved in profile)`);
   };
 
   const renderPlanAndJob = () => {
@@ -1984,52 +2376,28 @@
   const computeQueueCounts = () => {
     const data = appState.data;
     if (!data) return { sysSteps: 0, userSteps: 0, userConfigsActive: 0, totalJobs: 0, estMb: 0 };
-    const osKey = data.system?.os || "linux";
     const items = data.catalog || [];
+    const cart = appState.cartIds;
 
-    let snapSteps = 0;
-    let skipLinFirefox = false;
-    if (osKey === "linux" && appState.snapCleanup.enabled) {
-      snapSteps += 1; // snap_purge_all
-      if (appState.snapCleanup.install_deb_firefox_first) {
-        snapSteps += 1;
-        skipLinFirefox = true;
+    let userSteps = 0;
+    const activeUserSet = new Set();
+    const userPrefixRe = /^user_(?:win|lin|mac)_([^_]+)_/;
+    for (const sid of cart) {
+      if (String(sid).startsWith("user_")) {
+        userSteps += 1;
+        const m = userPrefixRe.exec(String(sid));
+        if (m) activeUserSet.add(m[1]);
       }
-      if (appState.snapCleanup.backup_user_data) snapSteps += 1;
     }
+    const totalJobs = cart.size;
+    const sysSteps = Math.max(0, totalJobs - userSteps);
 
-    const tweaksStep = appState.applySystemTweaks && (data.os_tweaks || []).length > 0 ? 1 : 0;
-    const ffDefaultStep = appState.applySystemTweaks && appState.systemTweaks.default_browser_firefox ? 1 : 0;
-    const pinStep = hasActiveDockOps() ? 1 : 0;
-    const termStep = (appState.terminalDefaultDir || "").trim() ? 1 : 0;
-
-    let appSteps = 0;
     let estMb = 0;
     for (const i of items) {
-      if (appState.selectedIds.has(i.id)) {
-        if (!(skipLinFirefox && i.id === "lin_firefox")) appSteps += 1;
-        estMb += i.est_mb || 0;
-      }
-    }
-    const sysSteps = snapSteps + tweaksStep + appSteps + pinStep + termStep + ffDefaultStep;
-
-    const existingUsers = new Set((data.users || []).map((u) => u.username));
-    let userSteps = 0;
-    let userConfigsActive = 0;
-    for (const [uname, c] of Object.entries(appState.userConfigs || {})) {
-      if (!existingUsers.has(uname)) continue;
-      const tasksN = (c.tasks || []).length;
-      const hasPriv = (c.privacy_options || []).length > 0;
-      const hasAv = Boolean((c.avatar_path || "").trim());
-      const hasWp = Boolean((c.wallpaper_path || "").trim());
-      const hasGit = Boolean((c.git_name || "").trim() || (c.git_email || "").trim());
-      const hasOv = Object.values(c.tweak_overrides || {}).some((v) => v === "enable" || v === "disable");
-      if (!tasksN && !hasPriv && !hasAv && !hasWp && !hasGit && !hasOv) continue;
-      userConfigsActive += 1;
-      userSteps += tasksN + (hasPriv ? 1 : 0) + (hasGit ? 1 : 0) + (hasAv ? 1 : 0) + (hasWp ? 1 : 0) + (hasOv ? 1 : 0);
+      if (cart.has(i.id)) estMb += i.est_mb || 0;
     }
 
-    return { sysSteps, userSteps, userConfigsActive, totalJobs: sysSteps + userSteps, estMb };
+    return { sysSteps, userSteps, userConfigsActive: activeUserSet.size, totalJobs, estMb };
   };
 
   const updateCounters = () => {
@@ -2059,13 +2427,20 @@
 
     const finished = appState.job && !appState.job.running && appState.job.finished_at && !appState.completionDismissed;
     if (!finished && !appState.immediateFeedback) {
-      const dockPins = (appState.dockConfig.enabled && appState.dockConfig.add_terminal ? 1 : 0) + appState.pinnedIds.size + appState.dockConfig.add_paths.size;
-      const dockRems = appState.dockConfig.enabled ? appState.dockConfig.remove_items.size : 0;
-      const dockTxt = appState.dockConfig.enabled && (dockPins || dockRems)
-        ? ` · 📌 ${dockPins} pin / ${dockRems} rm`
-        : "";
-      $("bottomSummary").textContent =
-        `${totalJobs} queued job${totalJobs === 1 ? "" : "s"} (${sysSteps} system · ${userSteps} user across ${userConfigsActive} account${userConfigsActive === 1 ? "" : "s"})${dockTxt} · ~${formatMB(estMb)}`;
+      const diff = appState.profileDiff;
+      if (totalJobs === 0 && diff && diff.total_desired > 0 && diff.pending_count === 0) {
+        $("bottomSummary").textContent = `All ${diff.total_desired} profile setting${diff.total_desired === 1 ? "" : "s"} in sync ✓`;
+      } else if (totalJobs === 0 && diff && diff.pending_count > 0) {
+        $("bottomSummary").textContent = `0 queued jobs · ${diff.pending_count} profile diff${diff.pending_count === 1 ? "" : "s"} not yet applied (see banner above)`;
+      } else {
+        const dockPins = (appState.dockConfig.enabled && appState.dockConfig.add_terminal ? 1 : 0) + appState.pinnedIds.size + appState.dockConfig.add_paths.size;
+        const dockRems = appState.dockConfig.enabled ? appState.dockConfig.remove_items.size : 0;
+        const dockTxt = appState.dockConfig.enabled && (dockPins || dockRems)
+          ? ` · 📌 ${dockPins} pin / ${dockRems} rm`
+          : "";
+        $("bottomSummary").textContent =
+          `${totalJobs} queued job${totalJobs === 1 ? "" : "s"} (${sysSteps} system · ${userSteps} user across ${userConfigsActive} account${userConfigsActive === 1 ? "" : "s"})${dockTxt} · ~${formatMB(estMb)}`;
+      }
     }
 
     $("btnPrevStep").classList.toggle("hidden", appState.step === 1);
@@ -2098,6 +2473,7 @@
 
   const renderAll = () => {
     renderSystemHeader();
+    renderProfileDiffBanner();
     renderSnapSection();
     renderSystemTweaks();
     renderDockConfig();
@@ -2150,8 +2526,8 @@
       const { index, step } = JSON.parse(e.data);
       if (appState.job.steps && appState.job.steps[index]) {
         appState.job.steps[index] = step;
-        if (step && step.status === "done") {
-          unqueueStepState(step);
+        if (step && step.status === "done" && step.id) {
+          appState.cartIds.delete(step.id);
           updateCounters();
         }
         renderPlanAndJob();
@@ -2245,17 +2621,30 @@
         b.addEventListener("click", () => loadWallpaperDir(b.dataset.wpNav));
       });
       $("wpModal").querySelectorAll("[data-wp-pick]").forEach((tile) => {
-        tile.addEventListener("click", () => {
+        tile.addEventListener("click", async () => {
           const uname = appState.wpPickerTargetUser;
-          if (uname) {
+          const srcPath = tile.dataset.wpPick;
+          if (uname && srcPath) {
             if (!appState.userConfigs[uname]) appState.userConfigs[uname] = { display_name: uname, tasks: [], avatar_path: "", wallpaper_path: "", git_name: "", git_email: "", tweak_overrides: {} };
+            let finalPath = srcPath;
+            try {
+              const imp = await api("/api/profile/import-asset", "POST", {
+                kind: appState.wpPickerMode,
+                username: uname,
+                source_path: srcPath,
+              });
+              if (imp && imp.asset_rel) finalPath = imp.asset_rel;
+            } catch {}
             if (appState.wpPickerMode === "avatar") {
-              appState.userConfigs[uname].avatar_path = tile.dataset.wpPick;
+              appState.userConfigs[uname].avatar_path = finalPath;
             } else {
-              appState.userConfigs[uname].wallpaper_path = tile.dataset.wpPick;
+              appState.userConfigs[uname].wallpaper_path = finalPath;
             }
+            markProfileChanged([userStepId(uname, appState.wpPickerMode)]);
             renderUsers();
-            updateCounters();
+            if (finalPath.startsWith("assets/")) {
+              toast(`Imported image into profile folder (${finalPath})`);
+            }
           }
           $("wpModal").classList.add("hidden");
         });
@@ -2274,6 +2663,8 @@
       appState.data = snap;
       appState.savedLogs = snap.saved_logs || [];
       appState.logsDir = snap.logs_dir || appState.logsDir;
+      appState.profileDiff = snap.profile_diff || null;
+      pruneCartAgainstDiff(appState.profileDiff, true);
       initSystemTweaksDefaults(snap.os_tweaks || []);
       syncUserConfigDefaults(snap.users || [], snap.user_tasks || []);
       if (!preserveSelections) {
@@ -2430,7 +2821,38 @@
 
     $("inputTerminalDefaultDir").addEventListener("input", (e) => {
       appState.terminalDefaultDir = e.target.value;
+      const hasVal = Boolean(e.target.value.trim());
+      markProfileChanged(hasVal ? ["apply_terminal_default_dir"] : [], hasVal ? [] : ["apply_terminal_default_dir"]);
+    });
+
+    $("btnAddAllDiffs")?.addEventListener("click", () => {
+      const pending = appState.profileDiff?.pending_items || [];
+      let added = 0;
+      for (const item of pending) {
+        if (item && item.id && !appState.cartIds.has(item.id)) {
+          appState.cartIds.add(item.id);
+          added += 1;
+        }
+      }
+      renderProfileDiffBanner();
+      renderSystemTweaks();
+      renderDockConfig();
+      renderCatalog();
       updateCounters();
+      if (appState.step === 3 && !appState.job.running) refreshPlan();
+      if (added > 0) {
+        toast(`Added ${added} profile diff${added === 1 ? "" : "s"} to To-Do Queue`);
+      }
+    });
+
+    $("btnToggleDiffDetails")?.addEventListener("click", () => {
+      appState.diffDetailsOpen = !appState.diffDetailsOpen;
+      renderProfileDiffBanner();
+    });
+
+    $("btnDismissDiffBanner")?.addEventListener("click", () => {
+      appState.diffBannerDismissed = true;
+      renderProfileDiffBanner();
     });
 
     $("macosAuthForm").addEventListener("submit", async (e) => {
@@ -2558,12 +2980,14 @@
       btn.addEventListener("click", async () => {
         appState.postAction = btn.dataset.power;
         renderPowerControls();
+        scheduleProfileSave();
         await syncPowerConfig();
       });
     });
 
     $("chkPowerOnlyOnSuccess").addEventListener("change", async (e) => {
       appState.powerOnlyOnSuccess = e.target.checked;
+      scheduleProfileSave();
       await syncPowerConfig();
     });
 
@@ -2593,53 +3017,11 @@
       window.location.href = `/api/log?token=${encodeURIComponent(TOKEN)}`;
     });
 
-    // Export / Import JSON profile (full PC blueprint — never includes passwords)
-    $("btnExportJson").addEventListener("click", () => {
-      const usersBlueprint = (appState.data?.users || []).map((u) => {
-        const cfg = appState.userConfigs[u.username] || {};
-        return {
-          username: u.username,
-          display_name: u.display_name || cfg.display_name || u.username,
-          is_admin: Boolean(u.is_admin),
-          tasks: cfg.tasks || [],
-          privacy_options: cfg.privacy_options || [],
-          avatar_path: cfg.avatar_path || "",
-          wallpaper_path: cfg.wallpaper_path || "",
-          git_name: cfg.git_name || "",
-          git_email: cfg.git_email || "",
-          tweak_overrides: cfg.tweak_overrides || {},
-        };
-      });
-      const profile = {
-        crossos_profile_version: 3,
-        os: appState.data?.system?.os,
-        exported_at: new Date().toISOString(),
-        selected_ids: Array.from(appState.selectedIds),
-        pinned_ids: Array.from(appState.pinnedIds),
-        dock_config: {
-          enabled: Boolean(appState.dockConfig.enabled),
-          add_terminal: Boolean(appState.dockConfig.add_terminal),
-          remove_items: Array.from(appState.dockConfig.remove_items),
-          add_catalog_ids: Array.from(appState.pinnedIds),
-          add_paths: Array.from(appState.dockConfig.add_paths),
-          replace_defaults: Boolean(appState.dockConfig.replace_defaults),
-        },
-        terminal_default_dir: (appState.terminalDefaultDir || "").trim(),
-        snap_cleanup: appState.snapCleanup,
-        apply_system_tweaks: appState.applySystemTweaks,
-        system_tweaks: appState.systemTweaks,
-        user_configs: appState.userConfigs,
-        users_blueprint: usersBlueprint,
-        post_action: appState.postAction,
-        power_only_on_success: appState.powerOnlyOnSuccess,
-      };
-      const blob = new Blob([JSON.stringify(profile, null, 2)], { type: "application/json" });
-      const a = document.createElement("a");
-      a.href = URL.createObjectURL(blob);
-      a.download = `crossos-profile-${profile.os || "setup"}.json`;
-      a.click();
-      URL.revokeObjectURL(a.href);
-      toast("Exported full PC setup profile JSON");
+    // Export / Import portable Profile Archive (.zip with images, or legacy .json — never includes passwords)
+    $("btnExportJson").addEventListener("click", async () => {
+      await saveProfileNow();
+      window.location.href = `/api/profile/export-zip?token=${encodeURIComponent(TOKEN)}`;
+      toast("Exported portable profile archive (.zip with images)");
     });
 
     $("btnImportJson").addEventListener("click", () => $("fileImportJson").click());
@@ -2647,88 +3029,45 @@
       const file = e.target.files?.[0];
       if (!file) return;
       try {
-        const parsed = JSON.parse(await file.text());
-        const validIds = new Set((appState.data?.catalog || []).map((i) => i.id));
-        const osPrefix = appState.data?.system?.os === "windows" ? "win_" : (appState.data?.system?.os === "macos" ? "mac_" : "lin_");
-        const mapCatalogId = (id) => {
-          if (validIds.has(id)) return id;
-          const mapped = String(id || "").replace(/^(win|lin|mac)_/, osPrefix);
-          return validIds.has(mapped) ? mapped : null;
-        };
-        appState.selectedIds = new Set((parsed.selected_ids || []).map(mapCatalogId).filter(Boolean));
-        const rawPins = [
-          ...(parsed.pinned_ids || []),
-          ...((parsed.dock_config && Array.isArray(parsed.dock_config.add_catalog_ids)) ? parsed.dock_config.add_catalog_ids : []),
-        ];
-        appState.pinnedIds = new Set(rawPins.map(mapCatalogId).filter(Boolean));
-        const impDock = parsed.dock_config && typeof parsed.dock_config === "object" ? parsed.dock_config : null;
-        const legacyTermPin = Boolean(parsed.system_tweaks && parsed.system_tweaks.pin_terminal_dock);
-        appState.dockConfig.remove_items = new Set(Array.isArray(impDock?.remove_items) ? impDock.remove_items.map(String) : []);
-        appState.dockConfig.add_paths = new Set(Array.isArray(impDock?.add_paths) ? impDock.add_paths.map(String) : []);
-        appState.dockConfig.add_terminal = impDock ? Boolean(impDock.add_terminal) : legacyTermPin;
-        appState.dockConfig.replace_defaults = Boolean(impDock?.replace_defaults);
-        appState.dockConfig.enabled = impDock
-          ? Boolean(impDock.enabled)
-          : Boolean(appState.pinnedIds.size > 0 || legacyTermPin);
-        appState.terminalDefaultDir = typeof parsed.terminal_default_dir === "string" ? parsed.terminal_default_dir : "";
-        if (parsed.snap_cleanup) Object.assign(appState.snapCleanup, parsed.snap_cleanup);
-        if (typeof parsed.apply_system_tweaks === "boolean") appState.applySystemTweaks = parsed.apply_system_tweaks;
-        if (parsed.system_tweaks && typeof parsed.system_tweaks === "object") {
-          const validTweaks = new Set((appState.data?.os_tweaks || []).map((t) => t.id));
-          for (const [k, v] of Object.entries(parsed.system_tweaks)) {
-            if (validTweaks.has(k)) appState.systemTweaks[k] = Boolean(v);
-          }
+        const buf = await file.arrayBuffer();
+        const res = await fetch("/api/profile/import", {
+          method: "POST",
+          headers: {
+            "X-CrossOS-Token": TOKEN,
+            "X-Filename": file.name || "profile.zip",
+            "Content-Type": "application/octet-stream",
+          },
+          body: buf,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+        if (data.profile) {
+          appState.data.profile = data.profile;
+          appState.data.profile_exists = true;
+          hydrateFromProfile(data.profile);
         }
-        const existingUserNames = new Set((appState.data?.users || []).map((u) => u.username));
-        appState.importedMissingUsers = [];
-
-        if (Array.isArray(parsed.users_blueprint) && parsed.users_blueprint.length) {
-          for (const bp of parsed.users_blueprint) {
-            if (!bp.username) continue;
-            if (existingUserNames.has(bp.username)) {
-              appState.userConfigs[bp.username] = {
-                display_name: bp.display_name || bp.username,
-                tasks: Array.isArray(bp.tasks) ? [...bp.tasks] : [],
-                privacy_options: Array.isArray(bp.privacy_options) ? [...bp.privacy_options] : [],
-                avatar_path: bp.avatar_path || "",
-                wallpaper_path: bp.wallpaper_path || "",
-                git_name: bp.git_name || "",
-                git_email: bp.git_email || "",
-                tweak_overrides: { ...(bp.tweak_overrides || {}) },
-              };
-            } else {
-              appState.importedMissingUsers.push(bp);
-            }
-          }
-        } else if (parsed.user_configs) {
-          for (const [uname, cfg] of Object.entries(parsed.user_configs)) {
-            if (existingUserNames.has(uname)) {
-              appState.userConfigs[uname] = {
-                display_name: cfg.display_name || uname,
-                tasks: Array.isArray(cfg.tasks) ? [...cfg.tasks] : [],
-                privacy_options: Array.isArray(cfg.privacy_options) ? [...cfg.privacy_options] : [],
-                avatar_path: cfg.avatar_path || "",
-                wallpaper_path: cfg.wallpaper_path || "",
-                git_name: cfg.git_name || "",
-                git_email: cfg.git_email || "",
-                tweak_overrides: { ...(cfg.tweak_overrides || {}) },
-              };
-            } else {
-              appState.importedMissingUsers.push({ username: uname, display_name: cfg.display_name || uname, ...cfg });
-            }
-          }
+        appState.profileDiff = data.profile_diff || null;
+        appState.cartIds.clear();
+        appState.diffBannerDismissed = false;
+        const pill = $("profileSavePill");
+        if (pill) {
+          pill.textContent = "✓ Profile imported";
+          pill.classList.remove("hidden", "pill-muted", "pill-red");
+          pill.classList.add("pill-green");
         }
-
-        if (["none", "standby", "shutdown"].includes(parsed.post_action)) appState.postAction = parsed.post_action;
-        if (typeof parsed.power_only_on_success === "boolean") appState.powerOnlyOnSuccess = parsed.power_only_on_success;
-        appState.activePreset = "custom";
         renderAll();
+        if (appState.step === 3 && !appState.job.running) refreshPlan();
+        const pendingN = appState.profileDiff?.pending_count || 0;
         const missingMsg = appState.importedMissingUsers.length
-          ? ` (${appState.importedMissingUsers.length} user(s) ready to create in Step 2)`
+          ? ` · ${appState.importedMissingUsers.length} user(s) ready to create in Step 2`
           : "";
-        toast(`Imported PC setup profile JSON${missingMsg}`);
+        const assetMsg = data.imported_assets ? ` · ${data.imported_assets} image(s) imported` : "";
+        const msg = `Imported profile (${pendingN} diff${pendingN === 1 ? "" : "s"} vs this machine${assetMsg}${missingMsg})`;
+        toast(msg);
+        setImmediateStatus("ok", msg);
       } catch (err) {
-        toast(`Invalid profile JSON: ${err.message}`, "err");
+        toast(`Profile import failed: ${err.message}`, "err");
+        setImmediateStatus("err", `Profile import: ${err.message}`);
       } finally {
         e.target.value = "";
       }
@@ -2762,7 +3101,11 @@
         });
         appState.data.users = res.users;
         syncUserConfigDefaults(res.users, appState.data.user_tasks || []);
-        // Re-check OS tweaks so Step 1 detects the new user needs system-wide tweaks applied in Step 3
+        if (res.profile_diff) {
+          appState.profileDiff = res.profile_diff;
+          appState.diffBannerDismissed = false;
+        }
+        // Re-check OS tweaks & profile diff so Step 1 / Banner detects the new user needs system-wide tweaks/Dock applied
         try {
           const fresh = await api("/api/state");
           if (fresh.os_tweaks) {
@@ -2771,10 +3114,13 @@
               appState.applySystemTweaks = true;
             }
           }
+          if (fresh.profile_diff) {
+            appState.profileDiff = fresh.profile_diff;
+            appState.diffBannerDismissed = false;
+          }
         } catch {}
-        renderSystemTweaks();
-        renderUsers();
-        updateCounters();
+        renderAll();
+        saveProfileNow();
         $("newUsername").value = "";
         $("newDisplayName").value = "";
         $("newPassword").value = "";
@@ -2806,12 +3152,37 @@
       appState.savedLogs = snap.saved_logs || [];
       appState.logsDir = snap.logs_dir || "";
       appState.updateInfo = snap.update || { checked: false, available: false };
+      appState.profileDiff = snap.profile_diff || null;
       if (appState.job.post_action) appState.postAction = appState.job.post_action;
       if (appState.job.power_only_on_success != null) appState.powerOnlyOnSuccess = Boolean(appState.job.power_only_on_success);
       appState.powerCountdown = appState.job.power_countdown || null;
       initSystemTweaksDefaults(snap.os_tweaks || []);
       syncUserConfigDefaults(snap.users || [], snap.user_tasks || []);
-      applyPreset("recommended", true);
+
+      if (snap.profile_exists && snap.profile) {
+        hydrateFromProfile(snap.profile);
+        appState.cartIds.clear();
+        const pill = $("profileSavePill");
+        if (pill) {
+          pill.textContent = "✓ Profile loaded";
+          pill.classList.remove("hidden", "pill-muted", "pill-red");
+          pill.classList.add("pill-green");
+        }
+        renderAll();
+      } else {
+        // Brand-new setup with no saved profile yet: seed defaults & create profile/profile.json
+        applyPreset("recommended", true);
+        const initQueue = Array.from(appState.selectedIds);
+        if (appState.applySystemTweaks) initQueue.push("apply_system_tweaks");
+        if (appState.snapCleanup.enabled) {
+          initQueue.push("snap_purge_all");
+          if (appState.snapCleanup.install_deb_firefox_first) initQueue.push("snap_pre_firefox");
+          if (appState.snapCleanup.backup_user_data) initQueue.push("snap_backup");
+        }
+        for (const sid of initQueue) appState.cartIds.add(sid);
+        renderAll();
+        saveProfileNow();
+      }
       connectSSE();
     } catch (err) {
       $("osSummary").textContent = "Failed to connect to local server";

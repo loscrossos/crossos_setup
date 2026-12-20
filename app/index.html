@@ -30,9 +30,10 @@
         <button class="btn btn-ghost btn-sm" id="btnUpgradeApps" title="Upgrade all currently installed apps (winget / brew / apt)">⚡ Upgrade Apps</button>
         <button class="btn btn-ghost btn-sm hidden" id="btnDesktopIcon" title="Add CrossOS Setup launcher icon to Admin Desktop">🖥 Desktop Icon</button>
         <button class="btn btn-ghost btn-sm" id="btnOpenLogs" title="Jump to saved run logs">Logs <span class="step-badge" id="badgeSavedLogs">0</span></button>
-        <button class="btn btn-ghost btn-sm" id="btnImportJson" title="Import setup profile JSON">Import JSON</button>
-        <input type="file" id="fileImportJson" accept=".json,application/json" hidden />
-        <button class="btn btn-ghost btn-sm" id="btnExportJson" title="Export current selections as JSON">Export JSON</button>
+        <span class="pill pill-muted hidden" id="profileSavePill" title="Active profile folder auto-saved on every change">✓ Saved</span>
+        <button class="btn btn-ghost btn-sm" id="btnImportJson" title="Import portable profile (.zip with images, or legacy .json)">📦 Import Profile</button>
+        <input type="file" id="fileImportJson" accept=".zip,.json,application/zip,application/json" hidden />
+        <button class="btn btn-ghost btn-sm" id="btnExportJson" title="Export active profile + imported wallpapers & avatars as a portable .zip">📦 Export Profile (.zip)</button>
         <button class="btn btn-ghost btn-sm" id="btnRescan" title="Re-scan installed software, settings & users">
           <span class="spin-icon" id="rescanIcon">↻</span> Re-Scan
         </button>
@@ -47,6 +48,22 @@
 
     <!-- Warnings Banner -->
     <section class="warnings-banner hidden" id="warningsBanner"></section>
+
+    <!-- Live Profile Diff Banner (shows differences between saved profile and current computer) -->
+    <section class="profile-diff-banner hidden" id="profileDiffBanner">
+      <div class="profile-diff-top">
+        <div>
+          <strong id="profileDiffTitle">⚡ Profile Diff</strong>
+          <div class="muted" id="profileDiffSummary">Some saved profile settings are not yet applied on this computer.</div>
+        </div>
+        <div class="profile-diff-actions">
+          <button type="button" class="btn btn-primary btn-sm" id="btnAddAllDiffs">+ Add All to Queue</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnToggleDiffDetails">Show Diffs</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnDismissDiffBanner" aria-label="Dismiss">✕</button>
+        </div>
+      </div>
+      <div class="profile-diff-list hidden" id="profileDiffList"></div>
+    </section>
 
     <!-- Prominent Colorful Timer-Based Completion Banner (visible from any tab when a run finishes) -->
     <section class="completion-banner hidden" id="completionBanner">

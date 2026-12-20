@@ -1,3 +1,4 @@
 logs/
+profile/
 __pycache__/
 *.pyc

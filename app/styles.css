@@ -1860,6 +1860,60 @@ html, body {
   animation: authPulse 0.9s ease 2;
 }
 
+/* Live Profile Diff Banner */
+.profile-diff-banner {
+  max-width: 1180px;
+  width: calc(100% - 56px);
+  margin: 12px auto 0;
+  padding: 13px 18px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent-soft) 75%, var(--bg-card));
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+}
+
+.profile-diff-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.profile-diff-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.profile-diff-list {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.profile-diff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  font-size: 12.8px;
+}
+
+.profile-diff-row-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 /* Toast */
 .toast-container {
   position: fixed;

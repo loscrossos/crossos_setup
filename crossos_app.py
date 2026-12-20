@@ -14,7 +14,9 @@ import argparse
 import atexit
 import ctypes
 import glob
+import hashlib
 import http.server
+import io
 import json
 import os
 import platform
@@ -42,6 +44,10 @@ APP_VERSION = "1.7.0"
 REPO_ROOT = Path(__file__).resolve().parent
 APP_DIR = REPO_ROOT / "app"
 LOGS_DIR = REPO_ROOT / "logs"
+PROFILE_DIR = REPO_ROOT / "profile"
+PROFILE_JSON_PATH = PROFILE_DIR / "profile.json"
+PROFILE_ASSETS_DIR = PROFILE_DIR / "assets"
+APPLIED_RECEIPTS_PATH = PROFILE_DIR / ".applied_state.json"
 LOG_FILENAME_RE = re.compile(r"^crossos_run_[0-9]{8}_[0-9]{6}(?:_[0-9]+)?\.log$")
 VALID_POWER_ACTIONS = ("none", "standby", "shutdown")
 GITHUB_REPO = "loscrossos/crossos_setup"
@@ -117,7 +123,7 @@ def apply_repo_update() -> tuple[bool, str]:
             if not inner:
                 return False, "Downloaded archive was empty."
             for item in inner.iterdir():
-                if item.name in ("logs", ".git"):
+                if item.name in ("logs", "profile", ".git"):
                     continue
                 dst = REPO_ROOT / item.name
                 if item.is_dir():
@@ -2424,7 +2430,7 @@ def delete_user_now(username: str) -> tuple[bool, str]:
 
 def apply_wallpaper_immediately(username: str, wallpaper_path: str, users: list[dict]) -> tuple[bool, str]:
     """Apply (or stage for first login on Windows) a wallpaper image for a single user immediately."""
-    wallpaper_path = wallpaper_path.strip()
+    wallpaper_path = resolve_profile_asset(wallpaper_path)
     if not wallpaper_path or not os.path.isfile(wallpaper_path):
         return False, f"Wallpaper image file not found: {wallpaper_path}"
     uinfo = next((u for u in users if u["username"] == username), None)
@@ -2445,6 +2451,8 @@ def apply_wallpaper_immediately(username: str, wallpaper_path: str, users: list[
             },
             "instant_wp",
         )
+        if rc == 0:
+            record_applied_receipt(f"user_wallpaper:{username}", file_sha8(wallpaper_path))
         msg = "Wallpaper applied." if uinfo.get("is_current") else "Wallpaper staged (will apply on user's next login)."
         return rc == 0, msg if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper.")
     if OS_KEY == "linux":
@@ -2452,17 +2460,21 @@ def apply_wallpaper_immediately(username: str, wallpaper_path: str, users: list[
             "id": "instant_wp",
             "_exec": {"type": "lin_user_wallpaper", "username": username, "home": uinfo.get("home") or f"/home/{username}", "wallpaper_path": wallpaper_path},
         })
+        if rc == 0:
+            record_applied_receipt(f"user_wallpaper:{username}", file_sha8(wallpaper_path))
         return rc == 0, ("Wallpaper applied." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper."))
     rc = temp_runner._execute_step({
         "id": "instant_wp",
         "_exec": {"type": "mac_user_wallpaper", "username": username, "home": uinfo.get("home") or f"/Users/{username}", "wallpaper_path": wallpaper_path},
     })
+    if rc == 0:
+        record_applied_receipt(f"user_wallpaper:{username}", file_sha8(wallpaper_path))
     return rc == 0, ("Wallpaper applied." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set wallpaper."))
 
 
 def apply_avatar_immediately(username: str, avatar_path: str, users: list[dict]) -> tuple[bool, str]:
     """Apply a user account picture (avatar) immediately on Windows, Linux, or macOS."""
-    avatar_path = avatar_path.strip()
+    avatar_path = resolve_profile_asset(avatar_path)
     if not avatar_path or not os.path.isfile(avatar_path):
         return False, f"Picture file not found: {avatar_path}"
     uinfo = next((u for u in users if u["username"] == username), None)
@@ -2471,17 +2483,23 @@ def apply_avatar_immediately(username: str, avatar_path: str, users: list[dict])
     temp_runner = JobRunner()
     if OS_KEY == "windows":
         rc = temp_runner._execute_win_user_avatar(username, uinfo.get("sid") or "", avatar_path, "instant_av")
+        if rc == 0:
+            record_applied_receipt(f"user_avatar:{username}", file_sha8(avatar_path))
         return rc == 0, ("User picture updated." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set user picture."))
     if OS_KEY == "linux":
         rc = temp_runner._execute_step({
             "id": "instant_av",
             "_exec": {"type": "lin_user_avatar", "username": username, "home": uinfo.get("home") or f"/home/{username}", "avatar_path": avatar_path},
         })
+        if rc == 0:
+            record_applied_receipt(f"user_avatar:{username}", file_sha8(avatar_path))
         return rc == 0, ("User picture updated." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set user picture."))
     rc = temp_runner._execute_step({
         "id": "instant_av",
         "_exec": {"type": "mac_user_avatar", "username": username, "home": uinfo.get("home") or f"/Users/{username}", "avatar_path": avatar_path},
     })
+    if rc == 0:
+        record_applied_receipt(f"user_avatar:{username}", file_sha8(avatar_path))
     return rc == 0, ("User picture updated." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to set user picture."))
 
 
@@ -2512,6 +2530,8 @@ def apply_user_privacy_immediately(username: str, privacy_options: list[str], us
             },
             "instant_priv",
         )
+        if rc == 0:
+            record_applied_receipt(f"user_privacy:{username}", ",".join(sorted(opts)))
         msg = (
             f"Applied {len(opts)} Windows privacy option(s) for '{username}'."
             if uinfo.get("is_current")
@@ -2523,11 +2543,15 @@ def apply_user_privacy_immediately(username: str, privacy_options: list[str], us
             "id": "instant_priv",
             "_exec": {"type": "lin_user_privacy", "username": username, "home": uinfo.get("home") or f"/home/{username}", "privacy_options": opts},
         })
+        if rc == 0:
+            record_applied_receipt(f"user_privacy:{username}", ",".join(sorted(opts)))
         return rc == 0, (f"Applied {len(opts)} Linux privacy option(s) for '{username}'." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to apply privacy options."))
     rc = temp_runner._execute_step({
         "id": "instant_priv",
         "_exec": {"type": "mac_user_privacy", "username": username, "home": uinfo.get("home") or f"/Users/{username}", "privacy_options": opts},
     })
+    if rc == 0:
+        record_applied_receipt(f"user_privacy:{username}", ",".join(sorted(opts)))
     return rc == 0, (f"Applied {len(opts)} macOS privacy option(s) for '{username}'." if rc == 0 else ("\n".join(temp_runner.logs[-5:]) or "Failed to apply privacy options."))
 
 
@@ -2988,8 +3012,8 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
         uinfo = user_map[uname]
         tasks = list(cfg.get("tasks") or [])
         privacy_options = [p for p in (cfg.get("privacy_options") or []) if isinstance(p, str) and p.strip()]
-        avatar_path = (cfg.get("avatar_path") or "").strip()
-        wallpaper_path = (cfg.get("wallpaper_path") or "").strip()
+        avatar_path = resolve_profile_asset(cfg.get("avatar_path") or "")
+        wallpaper_path = resolve_profile_asset(cfg.get("wallpaper_path") or "")
         git_name = (cfg.get("git_name") or "").strip()
         git_email = (cfg.get("git_email") or "").strip()
         raw_overrides = cfg.get("tweak_overrides") or {}
@@ -3218,9 +3242,792 @@ def build_execution_plan(payload: dict, catalog_items: list[dict], users: list[d
                     "_exec": {"type": "mac_user_overrides", "username": uname, "home": home, "overrides": active_overrides},
                 })
 
+    cart_step_ids = payload.get("cart_step_ids")
+    if isinstance(cart_step_ids, list):
+        allowed = set(str(x) for x in cart_step_ids)
+        steps = [s for s in steps if s["id"] in allowed]
+
     for s in steps:
         s["needs_admin"] = step_needs_admin(s)
     return steps
+
+
+# ---------------------------------------------------------------------------
+# Persistent Local Profile Folder (<repo>/profile/), Asset Store, ZIP & Live Diff Engine
+# ---------------------------------------------------------------------------
+
+_PROFILE_LOCK = threading.Lock()
+
+
+def ensure_profile_dir() -> Path:
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    (PROFILE_ASSETS_DIR / "wallpapers").mkdir(parents=True, exist_ok=True)
+    (PROFILE_ASSETS_DIR / "avatars").mkdir(parents=True, exist_ok=True)
+    if OS_KEY != "windows":
+        try:
+            os.chmod(PROFILE_DIR, 0o755)
+            os.chmod(PROFILE_ASSETS_DIR, 0o755)
+        except OSError:
+            pass
+    return PROFILE_DIR
+
+
+def _chown_profile_path(p: Path) -> None:
+    """Keep profile files owned by the real desktop user when running under sudo on Linux."""
+    if OS_KEY == "windows" or os.geteuid() != 0:
+        return
+    sudo_u = os.environ.get("SUDO_USER")
+    if not sudo_u or sudo_u == "root":
+        return
+    try:
+        import pwd
+        pw = pwd.getpwnam(sudo_u)
+        os.chown(p, pw.pw_uid, pw.pw_gid)
+    except Exception:
+        pass
+
+
+def file_sha8(path_str: str) -> str:
+    try:
+        h = hashlib.sha256()
+        with open(path_str, "rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()[:8]
+    except OSError:
+        return ""
+
+
+def resolve_profile_asset(path_str: str) -> str:
+    """Resolve a profile-relative asset path (assets/...) into an absolute path safely."""
+    raw = (path_str or "").strip()
+    if not raw:
+        return ""
+    norm = raw.replace("\\", "/")
+    if norm.startswith("assets/"):
+        candidate = (PROFILE_DIR / norm).resolve()
+        try:
+            candidate.relative_to(PROFILE_DIR.resolve())
+            return str(candidate)
+        except ValueError:
+            return ""
+    return raw
+
+
+def _canonical_app_key(app_id: str) -> str:
+    s = str(app_id or "").strip()
+    return re.sub(r"^(win|lin|mac)_", "", s)
+
+
+def _os_catalog_prefix() -> str:
+    return "win_" if OS_KEY == "windows" else ("mac_" if OS_KEY == "macos" else "lin_")
+
+
+def _map_canonical_to_os_ids(canonical_list: list[str], valid_ids: set[str]) -> list[str]:
+    pref = _os_catalog_prefix()
+    out: list[str] = []
+    for raw in canonical_list or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        if s in valid_ids:
+            cand = s
+        else:
+            cand = pref + _canonical_app_key(s)
+            if cand not in valid_ids:
+                continue
+        if cand not in out:
+            out.append(cand)
+    return out
+
+
+def default_profile() -> dict:
+    return {
+        "crossos_profile_version": 4,
+        "updated_at": "",
+        "selected_apps": [],
+        "pinned_apps": [],
+        "terminal_default_dir": "",
+        "apply_system_tweaks": False,
+        "system_tweaks": {},
+        "dock_config": {
+            "enabled": False,
+            "add_terminal": True,
+            "replace_defaults": False,
+            "remove_items_by_os": {},
+            "add_paths_by_os": {},
+        },
+        "snap_cleanup": {
+            "enabled": False,
+            "install_deb_firefox_first": True,
+            "backup_user_data": True,
+            "delete_user_data": True,
+        },
+        "users": {},
+        "post_action": "none",
+        "power_only_on_success": False,
+    }
+
+
+def _normalize_profile_dict(raw: dict, existing: dict | None = None) -> dict:
+    """Normalize v2/v3/v4 profile JSON into canonical v4 schema while preserving other-OS settings."""
+    base = default_profile()
+    if isinstance(existing, dict):
+        # Preserve other-OS dock lists and tweaks from existing profile on disk
+        ex_dock = existing.get("dock_config") or {}
+        if isinstance(ex_dock.get("remove_items_by_os"), dict):
+            base["dock_config"]["remove_items_by_os"] = {
+                str(k): [str(x) for x in v] for k, v in ex_dock["remove_items_by_os"].items() if isinstance(v, list)
+            }
+        if isinstance(ex_dock.get("add_paths_by_os"), dict):
+            base["dock_config"]["add_paths_by_os"] = {
+                str(k): [str(x) for x in v] for k, v in ex_dock["add_paths_by_os"].items() if isinstance(v, list)
+            }
+        if isinstance(existing.get("system_tweaks"), dict):
+            base["system_tweaks"] = {str(k): bool(v) for k, v in existing["system_tweaks"].items()}
+
+    if not isinstance(raw, dict):
+        return base
+
+    # Selected apps (support both v4 selected_apps and v2/v3 selected_ids)
+    raw_sel = raw.get("selected_apps") if isinstance(raw.get("selected_apps"), list) else raw.get("selected_ids")
+    if isinstance(raw_sel, list):
+        seen_s: list[str] = []
+        for x in raw_sel:
+            ck = _canonical_app_key(x)
+            if ck and ck not in seen_s:
+                seen_s.append(ck)
+        base["selected_apps"] = seen_s
+
+    # Pinned apps (support v4 pinned_apps, v2/v3 pinned_ids, dock_config.add_catalog_ids)
+    raw_dc = raw.get("dock_config") if isinstance(raw.get("dock_config"), dict) else {}
+    raw_pin = []
+    if isinstance(raw.get("pinned_apps"), list):
+        raw_pin.extend(raw["pinned_apps"])
+    if isinstance(raw.get("pinned_ids"), list):
+        raw_pin.extend(raw["pinned_ids"])
+    if isinstance(raw_dc.get("add_catalog_ids"), list):
+        raw_pin.extend(raw_dc["add_catalog_ids"])
+    seen_p: list[str] = []
+    for x in raw_pin:
+        ck = _canonical_app_key(x)
+        if ck and ck not in seen_p:
+            seen_p.append(ck)
+    base["pinned_apps"] = seen_p
+
+    if isinstance(raw.get("terminal_default_dir"), str):
+        base["terminal_default_dir"] = raw["terminal_default_dir"].strip()
+
+    if isinstance(raw.get("apply_system_tweaks"), bool):
+        base["apply_system_tweaks"] = raw["apply_system_tweaks"]
+
+    if isinstance(raw.get("system_tweaks"), dict):
+        for k, v in raw["system_tweaks"].items():
+            if k == "pin_terminal_dock":
+                continue
+            base["system_tweaks"][str(k)] = bool(v)
+
+    legacy_term = bool((raw.get("system_tweaks") or {}).get("pin_terminal_dock"))
+    if raw_dc:
+        base["dock_config"]["enabled"] = bool(raw_dc.get("enabled", False))
+        base["dock_config"]["add_terminal"] = bool(raw_dc.get("add_terminal", legacy_term))
+        base["dock_config"]["replace_defaults"] = bool(raw_dc.get("replace_defaults", False))
+        if isinstance(raw_dc.get("remove_items_by_os"), dict):
+            for ok, ov in raw_dc["remove_items_by_os"].items():
+                if isinstance(ov, list):
+                    base["dock_config"]["remove_items_by_os"][str(ok)] = [str(x) for x in ov if str(x).strip()]
+        if isinstance(raw_dc.get("remove_items"), list):
+            os_slot = str(raw.get("os") or OS_KEY)
+            base["dock_config"]["remove_items_by_os"][os_slot] = [str(x) for x in raw_dc["remove_items"] if str(x).strip()]
+        if isinstance(raw_dc.get("add_paths_by_os"), dict):
+            for ok, ov in raw_dc["add_paths_by_os"].items():
+                if isinstance(ov, list):
+                    base["dock_config"]["add_paths_by_os"][str(ok)] = [str(x) for x in ov if str(x).strip()]
+        if isinstance(raw_dc.get("add_paths"), list):
+            os_slot = str(raw.get("os") or OS_KEY)
+            base["dock_config"]["add_paths_by_os"][os_slot] = [str(x) for x in raw_dc["add_paths"] if str(x).strip()]
+    elif legacy_term or seen_p:
+        base["dock_config"]["enabled"] = True
+        base["dock_config"]["add_terminal"] = legacy_term
+
+    if isinstance(raw.get("snap_cleanup"), dict):
+        for k in ("enabled", "install_deb_firefox_first", "backup_user_data", "delete_user_data"):
+            if k in raw["snap_cleanup"]:
+                base["snap_cleanup"][k] = bool(raw["snap_cleanup"][k])
+
+    # Users (support v4 users dict, v2/v3 users_blueprint list, and user_configs dict)
+    users_out: dict[str, dict] = {}
+    if isinstance(raw.get("users"), dict):
+        for uname, ucfg in raw["users"].items():
+            if isinstance(ucfg, dict) and str(uname).strip():
+                u = str(uname).strip()
+                users_out[u] = {
+                    "username": u,
+                    "display_name": str(ucfg.get("display_name") or u),
+                    "is_admin": bool(ucfg.get("is_admin", False)),
+                    "tasks": [str(x) for x in (ucfg.get("tasks") or []) if str(x).strip()],
+                    "privacy_options": [str(x) for x in (ucfg.get("privacy_options") or []) if str(x).strip()],
+                    "avatar_path": str(ucfg.get("avatar_path") or ucfg.get("avatar_asset") or "").strip(),
+                    "wallpaper_path": str(ucfg.get("wallpaper_path") or ucfg.get("wallpaper_asset") or "").strip(),
+                    "git_name": str(ucfg.get("git_name") or "").strip(),
+                    "git_email": str(ucfg.get("git_email") or "").strip(),
+                    "tweak_overrides": {
+                        str(k): str(v) for k, v in (ucfg.get("tweak_overrides") or {}).items()
+                        if v in ("enable", "disable")
+                    },
+                }
+    elif isinstance(raw.get("users_blueprint"), list) and raw["users_blueprint"]:
+        for bp in raw["users_blueprint"]:
+            if not isinstance(bp, dict) or not str(bp.get("username") or "").strip():
+                continue
+            u = str(bp["username"]).strip()
+            users_out[u] = {
+                "username": u,
+                "display_name": str(bp.get("display_name") or u),
+                "is_admin": bool(bp.get("is_admin", False)),
+                "tasks": [str(x) for x in (bp.get("tasks") or []) if str(x).strip()],
+                "privacy_options": [str(x) for x in (bp.get("privacy_options") or []) if str(x).strip()],
+                "avatar_path": str(bp.get("avatar_path") or "").strip(),
+                "wallpaper_path": str(bp.get("wallpaper_path") or "").strip(),
+                "git_name": str(bp.get("git_name") or "").strip(),
+                "git_email": str(bp.get("git_email") or "").strip(),
+                "tweak_overrides": {
+                    str(k): str(v) for k, v in (bp.get("tweak_overrides") or {}).items()
+                    if v in ("enable", "disable")
+                },
+            }
+    elif isinstance(raw.get("user_configs"), dict):
+        for uname, ucfg in raw["user_configs"].items():
+            if not isinstance(ucfg, dict) or not str(uname).strip():
+                continue
+            u = str(uname).strip()
+            users_out[u] = {
+                "username": u,
+                "display_name": str(ucfg.get("display_name") or u),
+                "is_admin": bool(ucfg.get("is_admin", False)),
+                "tasks": [str(x) for x in (ucfg.get("tasks") or []) if str(x).strip()],
+                "privacy_options": [str(x) for x in (ucfg.get("privacy_options") or []) if str(x).strip()],
+                "avatar_path": str(ucfg.get("avatar_path") or "").strip(),
+                "wallpaper_path": str(ucfg.get("wallpaper_path") or "").strip(),
+                "git_name": str(ucfg.get("git_name") or "").strip(),
+                "git_email": str(ucfg.get("git_email") or "").strip(),
+                "tweak_overrides": {
+                    str(k): str(v) for k, v in (ucfg.get("tweak_overrides") or {}).items()
+                    if v in ("enable", "disable")
+                },
+            }
+    base["users"] = users_out
+
+    if raw.get("post_action") in VALID_POWER_ACTIONS:
+        base["post_action"] = raw["post_action"]
+    if isinstance(raw.get("power_only_on_success"), bool):
+        base["power_only_on_success"] = raw["power_only_on_success"]
+    base["updated_at"] = str(raw.get("updated_at") or datetime.now().isoformat(timespec="seconds"))
+    return base
+
+
+def load_profile() -> tuple[dict, bool]:
+    with _PROFILE_LOCK:
+        if PROFILE_JSON_PATH.is_file():
+            try:
+                raw = json.loads(PROFILE_JSON_PATH.read_text(encoding="utf-8"))
+                return _normalize_profile_dict(raw), True
+            except Exception:
+                pass
+        return default_profile(), False
+
+
+def save_profile(raw_data: dict, merge_existing: bool = True) -> dict:
+    with _PROFILE_LOCK:
+        ensure_profile_dir()
+        existing = None
+        if merge_existing and PROFILE_JSON_PATH.is_file():
+            try:
+                existing = json.loads(PROFILE_JSON_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                existing = None
+        norm = _normalize_profile_dict(raw_data, existing=existing)
+        norm["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        tmp = PROFILE_DIR / "profile.json.tmp"
+        tmp.write_text(json.dumps(norm, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
+        _chown_profile_path(tmp)
+        os.replace(tmp, PROFILE_JSON_PATH)
+        return norm
+
+
+def import_profile_asset(kind: str, username: str, source_path: str = "", raw_bytes: bytes | None = None, filename: str = "") -> tuple[bool, dict]:
+    """Copy or store an image into <repo>/profile/assets/{wallpapers|avatars}/ and return its portable relative path."""
+    subdir = "avatars" if kind == "avatar" else "wallpapers"
+    safe_user = re.sub(r"[^A-Za-z0-9_-]", "_", (username or "user").strip()) or "user"
+    ensure_profile_dir()
+    target_dir = PROFILE_ASSETS_DIR / subdir
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if raw_bytes is not None:
+        if len(raw_bytes) > 25 * 1024 * 1024:
+            return False, {"error": "Image file exceeds 25 MB limit."}
+        ext = Path(filename or "image.jpg").suffix.lower()
+        if ext not in IMAGE_EXTS:
+            return False, {"error": f"Unsupported image format: {ext or 'unknown'}"}
+        data = raw_bytes
+    else:
+        resolved = resolve_profile_asset(source_path)
+        if not resolved or not os.path.isfile(resolved):
+            return False, {"error": f"Image file not found: {source_path}"}
+        p = Path(resolved)
+        ext = p.suffix.lower()
+        if ext not in IMAGE_EXTS:
+            return False, {"error": f"Unsupported image format: {ext or 'unknown'}"}
+        if p.stat().st_size > 25 * 1024 * 1024:
+            return False, {"error": "Image file exceeds 25 MB limit."}
+        data = p.read_bytes()
+
+    sha8 = hashlib.sha256(data).hexdigest()[:8]
+    fname = f"{safe_user}_{sha8}{ext}"
+    dest = target_dir / fname
+
+    # Clean old unused copies for this same user+kind
+    for old in target_dir.glob(f"{safe_user}_*"):
+        if old.name != fname:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+    if not dest.is_file():
+        dest.write_bytes(data)
+        try:
+            os.chmod(dest, 0o644)
+        except OSError:
+            pass
+        _chown_profile_path(dest)
+
+    rel = f"assets/{subdir}/{fname}"
+    return True, {"ok": True, "asset_rel": rel, "full_path": str(dest), "sha8": sha8}
+
+
+def export_profile_zip(profile: dict) -> bytes:
+    """Package profile.json + profile/assets/* into a portable ZIP archive (never includes passwords or local receipts)."""
+    ensure_profile_dir()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("profile.json", json.dumps(profile, indent=2) + "\n")
+        if PROFILE_ASSETS_DIR.is_dir():
+            for root, _dirs, files in os.walk(PROFILE_ASSETS_DIR):
+                for fn in sorted(files):
+                    fp = Path(root) / fn
+                    if not fp.is_file() or fp.name.startswith("."):
+                        continue
+                    arc = fp.relative_to(PROFILE_DIR).as_posix()
+                    zf.write(fp, arcname=arc)
+    return buf.getvalue()
+
+
+def import_profile_archive(raw_bytes: bytes, filename: str = "") -> tuple[bool, dict]:
+    """Import a .zip profile bundle (profile.json + assets/) OR a legacy .json profile file."""
+    if not raw_bytes:
+        return False, {"error": "Empty profile file."}
+    ensure_profile_dir()
+
+    if raw_bytes[:4] == b"PK\x03\x04":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+                names = zf.namelist()
+                prof_member = next((n for n in names if n == "profile.json" or n.endswith("/profile.json")), None)
+                if not prof_member:
+                    return False, {"error": "ZIP archive does not contain profile.json."}
+                prefix = prof_member[:-len("profile.json")]
+                parsed = json.loads(zf.read(prof_member).decode("utf-8"))
+                # Safely extract assets/* into PROFILE_DIR/assets/
+                extracted_assets = 0
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    rel = info.filename
+                    if prefix and rel.startswith(prefix):
+                        rel = rel[len(prefix):]
+                    rel = rel.replace("\\", "/").lstrip("/")
+                    if not rel.startswith("assets/"):
+                        continue
+                    if ".." in Path(rel).parts:
+                        continue
+                    dest = (PROFILE_DIR / rel).resolve()
+                    try:
+                        dest.relative_to(PROFILE_ASSETS_DIR.resolve())
+                    except ValueError:
+                        continue
+                    if dest.suffix.lower() not in IMAGE_EXTS:
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(zf.read(info.filename))
+                    try:
+                        os.chmod(dest, 0o644)
+                    except OSError:
+                        pass
+                    _chown_profile_path(dest)
+                    extracted_assets += 1
+        except Exception as exc:
+            return False, {"error": f"Invalid profile ZIP: {exc}"}
+        saved = save_profile(parsed, merge_existing=False)
+        return True, {"ok": True, "profile": saved, "imported_assets": extracted_assets, "format": "zip"}
+
+    # Fallback: legacy JSON profile
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except Exception as exc:
+        return False, {"error": f"Invalid profile JSON: {exc}"}
+    norm = _normalize_profile_dict(parsed, existing=None)
+    # Auto-import any local wallpaper/avatar paths that happen to exist on this machine
+    imported_assets = 0
+    for uname, ucfg in norm.get("users", {}).items():
+        for field, kind in (("avatar_path", "avatar"), ("wallpaper_path", "wallpaper")):
+            val = (ucfg.get(field) or "").strip()
+            if val and not val.startswith("assets/") and os.path.isfile(val):
+                ok_a, res_a = import_profile_asset(kind, uname, source_path=val)
+                if ok_a:
+                    ucfg[field] = res_a["asset_rel"]
+                    imported_assets += 1
+    saved = save_profile(norm, merge_existing=False)
+    return True, {"ok": True, "profile": saved, "imported_assets": imported_assets, "format": "json"}
+
+
+# --- Machine-Local Applied Receipts (excluded from exported ZIP) ---
+
+def _load_receipts() -> dict:
+    host = socket.gethostname()
+    if not APPLIED_RECEIPTS_PATH.is_file():
+        return {}
+    try:
+        all_r = json.loads(APPLIED_RECEIPTS_PATH.read_text(encoding="utf-8"))
+        return dict(all_r.get(host) or {}) if isinstance(all_r, dict) else {}
+    except Exception:
+        return {}
+
+
+def record_applied_receipt(key: str, fingerprint: str) -> None:
+    if not key:
+        return
+    with _PROFILE_LOCK:
+        ensure_profile_dir()
+        host = socket.gethostname()
+        all_r: dict = {}
+        if APPLIED_RECEIPTS_PATH.is_file():
+            try:
+                loaded = json.loads(APPLIED_RECEIPTS_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    all_r = loaded
+            except Exception:
+                all_r = {}
+        host_map = dict(all_r.get(host) or {})
+        host_map[key] = {"fp": str(fingerprint), "at": datetime.now().isoformat(timespec="seconds")}
+        all_r[host] = host_map
+        try:
+            tmp = PROFILE_DIR / ".applied_state.json.tmp"
+            tmp.write_text(json.dumps(all_r, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, APPLIED_RECEIPTS_PATH)
+            _chown_profile_path(APPLIED_RECEIPTS_PATH)
+        except OSError:
+            pass
+
+
+def _has_receipt(receipts: dict, key: str, fingerprint: str) -> bool:
+    ent = receipts.get(key)
+    return isinstance(ent, dict) and str(ent.get("fp")) == str(fingerprint)
+
+
+def _record_step_receipt(step: dict) -> None:
+    """Record a machine-local receipt when a queued step completes with exit code 0."""
+    spec = step.get("_exec") or {}
+    stype = spec.get("type") or ""
+    if stype == "pin_apps_dock":
+        fp = json.dumps({
+            "pinned": sorted(spec.get("pinned_ids") or []),
+            "term": bool(spec.get("include_terminal")),
+            "rem": sorted(spec.get("remove_items") or []),
+            "add_p": sorted(spec.get("add_paths") or []),
+            "rep": bool(spec.get("replace_defaults")),
+            "users": sorted(u.get("username", "") for u in (spec.get("users") or [])),
+        }, sort_keys=True)
+        record_applied_receipt("pin_apps_dock", hashlib.sha256(fp.encode()).hexdigest()[:12])
+    elif stype == "apply_terminal_default_dir":
+        fp = f"{spec.get('directory', '')}|{','.join(sorted(u.get('username', '') for u in (spec.get('users') or [])))}"
+        record_applied_receipt("terminal_default_dir", fp)
+    elif stype == "set_default_browser_firefox":
+        record_applied_receipt("default_browser_firefox", "1")
+    elif stype in ("mac_user_task", "lin_user_task"):
+        record_applied_receipt(f"user_task:{spec.get('username')}:{spec.get('task')}", "1")
+    elif stype in ("mac_user_privacy", "lin_user_privacy"):
+        opts = ",".join(sorted(spec.get("privacy_options") or []))
+        record_applied_receipt(f"user_privacy:{spec.get('username')}", opts)
+    elif stype == "unix_user_git_identity":
+        record_applied_receipt(f"user_git:{spec.get('username')}", f"{spec.get('git_name', '')}|{spec.get('git_email', '')}")
+    elif stype in ("mac_user_avatar", "lin_user_avatar"):
+        record_applied_receipt(f"user_avatar:{spec.get('username')}", file_sha8(spec.get("avatar_path") or ""))
+    elif stype in ("mac_user_wallpaper", "lin_user_wallpaper"):
+        record_applied_receipt(f"user_wallpaper:{spec.get('username')}", file_sha8(spec.get("wallpaper_path") or ""))
+    elif stype in ("mac_user_overrides", "lin_user_overrides"):
+        ov_fp = json.dumps(sorted((spec.get("overrides") or {}).items()))
+        record_applied_receipt(f"user_overrides:{spec.get('username')}", ov_fp)
+    elif stype == "win_user_tasks":
+        u = spec.get("username", "")
+        for tid in (spec.get("tasks") or []):
+            record_applied_receipt(f"user_task:{u}:{tid}", "1")
+        if spec.get("privacy_options"):
+            record_applied_receipt(f"user_privacy:{u}", ",".join(sorted(spec["privacy_options"])))
+        if spec.get("git_name") or spec.get("git_email"):
+            record_applied_receipt(f"user_git:{u}", f"{spec.get('git_name', '')}|{spec.get('git_email', '')}")
+        if spec.get("avatar_path"):
+            record_applied_receipt(f"user_avatar:{u}", file_sha8(spec["avatar_path"]))
+        if spec.get("wallpaper_path"):
+            record_applied_receipt(f"user_wallpaper:{u}", file_sha8(spec["wallpaper_path"]))
+        if spec.get("tweak_overrides"):
+            record_applied_receipt(f"user_overrides:{u}", json.dumps(sorted(spec["tweak_overrides"].items())))
+
+
+def profile_to_plan_payload(profile: dict, catalog: list[dict], os_tweaks: list[dict]) -> dict:
+    """Convert canonical v4 profile into a build_execution_plan() payload for the current OS."""
+    valid_ids = {i["id"] for i in catalog}
+    valid_tweaks = {t["id"] for t in os_tweaks}
+    selected_ids = _map_canonical_to_os_ids(profile.get("selected_apps") or [], valid_ids)
+    pinned_ids = _map_canonical_to_os_ids(profile.get("pinned_apps") or [], valid_ids)
+    dc = profile.get("dock_config") or {}
+    rem_items = list((dc.get("remove_items_by_os") or {}).get(OS_KEY) or [])
+    add_paths = list((dc.get("add_paths_by_os") or {}).get(OS_KEY) or [])
+    sys_tw = {k: bool(v) for k, v in (profile.get("system_tweaks") or {}).items() if k in valid_tweaks}
+    return {
+        "selected_ids": selected_ids,
+        "pinned_ids": pinned_ids,
+        "dock_config": {
+            "enabled": bool(dc.get("enabled", False)),
+            "add_terminal": bool(dc.get("add_terminal", False)),
+            "remove_items": rem_items,
+            "add_catalog_ids": pinned_ids,
+            "add_paths": add_paths,
+            "replace_defaults": bool(dc.get("replace_defaults", False)),
+        },
+        "terminal_default_dir": (profile.get("terminal_default_dir") or "").strip(),
+        "snap_cleanup": dict(profile.get("snap_cleanup") or {}),
+        "apply_system_tweaks": bool(profile.get("apply_system_tweaks", False)),
+        "system_tweaks": sys_tw,
+        "user_configs": dict(profile.get("users") or {}),
+    }
+
+
+def _check_dock_step_applied(spec: dict, dock_state: dict, receipts: dict) -> tuple[bool, str]:
+    """Check whether the desired Dock / Taskbar configuration is already satisfied on this machine."""
+    rem_items = [str(x).strip() for x in (spec.get("remove_items") or []) if str(x).strip()]
+    pinned_ids = spec.get("pinned_ids") or []
+    include_terminal = bool(spec.get("include_terminal", False))
+    add_paths = [str(x).strip() for x in (spec.get("add_paths") or []) if str(x).strip()]
+    replace_defaults = bool(spec.get("replace_defaults", False))
+    users = spec.get("users") or []
+
+    fp = hashlib.sha256(json.dumps({
+        "pinned": sorted(pinned_ids),
+        "term": include_terminal,
+        "rem": sorted(rem_items),
+        "add_p": sorted(add_paths),
+        "rep": replace_defaults,
+        "users": sorted(u.get("username", "") for u in users),
+    }, sort_keys=True).encode()).hexdigest()[:12]
+
+    if OS_KEY == "macos":
+        # 1. Always inspect current user's live Dock directly!
+        rem_norm = {os.path.basename(r.rstrip("/")).lower() for r in rem_items}
+        cur_rem = [x["name"] for x in (dock_state.get("removable_items") or []) if x.get("in_current_dock") and x["id"].lower() in rem_norm]
+        desired_add_paths: list[tuple[str, str]] = []
+        if include_terminal:
+            desired_add_paths.append(("Terminal", "/System/Applications/Utilities/Terminal.app"))
+        for pid in pinned_ids:
+            ap = (APP_PIN_TARGETS.get(pid) or {}).get("mac_app")
+            if ap:
+                desired_add_paths.append((Path(ap).stem, ap))
+        for ap in add_paths:
+            desired_add_paths.append((Path(ap).stem, ap))
+        cur_dock_bases = {x["id"].lower() for x in (dock_state.get("removable_items") or []) if x.get("in_current_dock")}
+        missing_add = [nm for nm, ap in desired_add_paths if os.path.basename(ap).lower() not in cur_dock_bases]
+        issues = []
+        if cur_rem:
+            issues.append(f"{len(cur_rem)} to remove ({', '.join(cur_rem[:3])}{'…' if len(cur_rem) > 3 else ''})")
+        if missing_add:
+            issues.append(f"{len(missing_add)} to pin ({', '.join(missing_add[:3])}{'…' if len(missing_add) > 3 else ''})")
+        if issues:
+            return False, "; ".join(issues)
+        # Current user's Dock matches! If there are other local users, verify via receipt (covers newly created users!)
+        curr = os.environ.get("SUDO_USER") or os.environ.get("USER") or ""
+        other_users = [u["username"] for u in users if u.get("username") and u["username"] != curr]
+        if other_users and not _has_receipt(receipts, "pin_apps_dock", fp):
+            return False, f"Needs applying for other user(s): {', '.join(other_users[:3])}"
+        return True, "In sync"
+
+    if OS_KEY == "linux":
+        rem_set = set(rem_items)
+        cur_rem = [x["name"] for x in (dock_state.get("removable_items") or []) if x.get("in_current_dock") and x["id"] in rem_set]
+        add_map = {x["id"]: x for x in (dock_state.get("addable_items") or [])}
+        missing_add = []
+        if include_terminal and not (add_map.get("__terminal__") or {}).get("in_current_dock"):
+            missing_add.append("Terminal")
+        for pid in pinned_ids:
+            if not (add_map.get(pid) or {}).get("in_current_dock"):
+                missing_add.append((add_map.get(pid) or {}).get("name") or pid)
+        if cur_rem or missing_add:
+            parts = []
+            if cur_rem:
+                parts.append(f"{len(cur_rem)} to remove")
+            if missing_add:
+                parts.append(f"{len(missing_add)} to pin")
+            return False, "; ".join(parts)
+        return _has_receipt(receipts, "pin_apps_dock", fp), "In sync"
+
+    # Windows
+    xml_ok = Path(r"C:\Users\Default\AppData\Local\Microsoft\Windows\Shell\LayoutModification.xml").exists()
+    if xml_ok and _has_receipt(receipts, "pin_apps_dock", fp):
+        return True, "In sync"
+    return False, "Taskbar layout pending"
+
+
+def compute_profile_diff(
+    profile: dict,
+    sys_info: dict,
+    catalog: list[dict],
+    os_tweaks: list[dict],
+    dock_state: dict,
+    users: list[dict],
+    snaps: dict,
+) -> dict:
+    """Compare desired profile against live system state and return exact pending diffs."""
+    payload = profile_to_plan_payload(profile, catalog, os_tweaks)
+    all_steps = build_execution_plan(payload, catalog, users)
+    receipts = _load_receipts()
+
+    cat_by_id = {i["id"]: i for i in catalog}
+    tweak_by_id = {t["id"]: t for t in os_tweaks}
+    user_by_name = {u["username"]: u for u in users}
+
+    pending_items: list[dict] = []
+    step_statuses: dict[str, dict] = {}
+    applied_count = 0
+
+    for s in all_steps:
+        sid = s["id"]
+        spec = s.get("_exec") or {}
+        stype = spec.get("type") or ""
+        meta = s.get("remove_meta") or {}
+        kind = meta.get("kind") or ""
+
+        is_applied = False
+        detail = "Pending"
+
+        if kind == "catalog":
+            ci = cat_by_id.get(sid)
+            is_applied = bool(ci and ci.get("installed"))
+            detail = "Installed" if is_applied else "Not installed"
+        elif kind in ("snap_cleanup", "snap_pre_firefox", "snap_backup"):
+            is_applied = not bool(snaps.get("snap_present"))
+            detail = "Snap removed" if is_applied else "Snap present"
+        elif kind == "system_tweaks":
+            desired_tw = spec.get("tweaks") or {}
+            diff_names = []
+            for tid, want in desired_tw.items():
+                if tid == "default_browser_firefox":
+                    continue
+                tw = tweak_by_id.get(tid)
+                if tw and bool(tw.get("current_state")) != bool(want):
+                    diff_names.append(tw["name"])
+            is_applied = len(diff_names) == 0
+            detail = "All tweaks in sync" if is_applied else f"{len(diff_names)} differ: {', '.join(diff_names[:2])}{'…' if len(diff_names) > 2 else ''}"
+        elif kind == "default_browser_firefox":
+            is_applied = _has_receipt(receipts, "default_browser_firefox", "1")
+            detail = "Configured" if is_applied else "Not configured"
+        elif kind == "dock_config":
+            is_applied, detail = _check_dock_step_applied(spec, dock_state, receipts)
+        elif kind == "terminal_default_dir":
+            tdir = spec.get("directory") or ""
+            fp = f"{tdir}|{','.join(sorted(u.get('username', '') for u in (spec.get('users') or [])))}"
+            is_applied = _has_receipt(receipts, "terminal_default_dir", fp)
+            detail = f"Configured ({tdir})" if is_applied else f"Set to {tdir}"
+        elif kind == "user_task":
+            u, tid = meta.get("username", ""), meta.get("task", "")
+            is_applied = _has_receipt(receipts, f"user_task:{u}:{tid}", "1")
+            detail = "Applied" if is_applied else "Not run yet"
+        elif kind == "user_privacy":
+            u = meta.get("username", "")
+            opts_fp = ",".join(sorted(spec.get("privacy_options") or []))
+            is_applied = _has_receipt(receipts, f"user_privacy:{u}", opts_fp)
+            detail = "Applied" if is_applied else "Pending"
+        elif kind == "user_git":
+            u = meta.get("username", "")
+            want_n = (spec.get("git_name") or "").strip()
+            want_e = (spec.get("git_email") or "").strip()
+            uinfo = user_by_name.get(u) or {}
+            gcfg = Path(uinfo.get("home") or "") / ".gitconfig"
+            if gcfg.is_file():
+                try:
+                    txt = gcfg.read_text(encoding="utf-8", errors="replace")
+                    n_ok = (not want_n) or (want_n in txt)
+                    e_ok = (not want_e) or (want_e in txt)
+                    is_applied = n_ok and e_ok
+                except OSError:
+                    is_applied = _has_receipt(receipts, f"user_git:{u}", f"{want_n}|{want_e}")
+            else:
+                is_applied = _has_receipt(receipts, f"user_git:{u}", f"{want_n}|{want_e}")
+            detail = "Configured" if is_applied else "Pending"
+        elif kind == "user_wallpaper":
+            u = meta.get("username", "")
+            wp = spec.get("wallpaper_path") or ""
+            sha = file_sha8(wp)
+            uinfo = user_by_name.get(u) or {}
+            # Live check if current user's Pictures folder already has crossos_wallpaper_<sha>*
+            pdir = Path(uinfo.get("home") or "") / "Pictures"
+            live_hit = bool(sha and pdir.is_dir() and any(pdir.glob(f"crossos_wallpaper_{sha}*")))
+            is_applied = bool(sha and (live_hit or _has_receipt(receipts, f"user_wallpaper:{u}", sha)))
+            detail = "Applied" if is_applied else ("File missing" if not sha else "Not applied")
+        elif kind == "user_avatar":
+            u = meta.get("username", "")
+            av = spec.get("avatar_path") or ""
+            sha = file_sha8(av)
+            is_applied = bool(sha and _has_receipt(receipts, f"user_avatar:{u}", sha))
+            detail = "Applied" if is_applied else ("File missing" if not sha else "Not applied")
+        elif kind == "user_overrides":
+            u = meta.get("username", "")
+            ov_fp = json.dumps(sorted((spec.get("overrides") or spec.get("tweak_overrides") or {}).items()))
+            is_applied = _has_receipt(receipts, f"user_overrides:{u}", ov_fp)
+            detail = "Applied" if is_applied else "Pending"
+
+        step_statuses[sid] = {"status": "applied" if is_applied else "pending", "detail": detail}
+        if is_applied:
+            applied_count += 1
+        else:
+            pending_items.append({
+                "id": sid,
+                "title": s["title"],
+                "category": s.get("category", ""),
+                "target": s.get("target", "System"),
+                "detail": detail,
+                "remove_meta": meta,
+                "needs_admin": bool(s.get("needs_admin", True)),
+            })
+
+    # Detect profile users that don't exist on this PC yet
+    existing_names = {u["username"] for u in users}
+    missing_users = []
+    for uname, ucfg in (profile.get("users") or {}).items():
+        if uname not in existing_names:
+            missing_users.append(dict(ucfg))
+
+    return {
+        "total_desired": len(all_steps),
+        "applied_count": applied_count,
+        "pending_count": len(pending_items),
+        "pending_step_ids": [p["id"] for p in pending_items],
+        "pending_items": pending_items,
+        "step_statuses": step_statuses,
+        "missing_users": missing_users,
+    }
 
 
 class JobRunner:
@@ -5406,6 +6213,11 @@ if ($sid -and (Test-Path ("Registry::HKEY_USERS\\" + $sid))) {{
                     step["status"] = "cancelled"
                 else:
                     step["status"] = "done" if rc == 0 else "failed"
+                if step["status"] == "done":
+                    try:
+                        _record_step_receipt(step)
+                    except Exception:
+                        pass
 
                 self.log(
                     f"--- Finished '{step['title']}' ({step['status']}, exit={rc}, {step['duration_s']}s) ---",
@@ -5481,6 +6293,9 @@ class CrossOSState:
         self.user_privacy_options: list[dict] = []
         self.os_tweaks: list[dict] = []
         self.dock_state: dict = {}
+        self.profile: dict = default_profile()
+        self.profile_exists: bool = False
+        self.profile_diff: dict = {}
         self.update_info: dict = {"checked": False, "available": False, "local_sha": get_local_commit_sha()[:7], "remote_sha": "", "remote_message": "", "error": ""}
         self._scan_lock = threading.Lock()
         self.rescan()
@@ -5504,7 +6319,17 @@ class CrossOSState:
             self.user_privacy_options = get_user_privacy_catalog()
             self.os_tweaks = get_os_tweaks_catalog(self.sys_info, scanner)
             self.dock_state = inspect_dock_state(self.catalog)
+            self.profile, self.profile_exists = load_profile()
+            self.profile_diff = compute_profile_diff(
+                self.profile, self.sys_info, self.catalog, self.os_tweaks, self.dock_state, self.users, self.snaps
+            )
             return self.public_snapshot()
+
+    def refresh_profile_diff(self) -> dict:
+        self.profile_diff = compute_profile_diff(
+            self.profile, self.sys_info, self.catalog, self.os_tweaks, self.dock_state, self.users, self.snaps
+        )
+        return self.profile_diff
 
     def public_snapshot(self) -> dict:
         return {
@@ -5516,6 +6341,10 @@ class CrossOSState:
             "user_privacy_options": self.user_privacy_options,
             "os_tweaks": self.os_tweaks,
             "dock_state": self.dock_state,
+            "profile": self.profile,
+            "profile_exists": self.profile_exists,
+            "profile_dir": str(PROFILE_DIR),
+            "profile_diff": self.profile_diff,
             "job": self.runner.get_state(),
             "saved_logs": list_saved_logs(),
             "logs_dir": str(LOGS_DIR),
@@ -5614,8 +6443,20 @@ def make_handler(state: CrossOSState):
                     self._send_json(browse_wallpaper_dir(d))
                     return
 
+                if route == "/api/profile/export-zip":
+                    zdata = export_profile_zip(state.profile)
+                    fname = f"crossos-profile-{datetime.now().strftime('%Y%m%d')}.zip"
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                    self.send_header("Content-Length", str(len(zdata)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(zdata)
+                    return
+
                 if route == "/api/files/image":
-                    img_p = (qs.get("path") or [""])[0]
+                    img_p = resolve_profile_asset((qs.get("path") or [""])[0])
                     p = Path(img_p) if img_p else None
                     if not p or not p.is_file() or p.suffix.lower() not in IMAGE_EXTS or p.stat().st_size > 25 * 1024 * 1024:
                         self.send_error(404)
@@ -5711,10 +6552,62 @@ def make_handler(state: CrossOSState):
                 self._send_json({"error": "Invalid or missing session token"}, status=401)
                 return
 
+            if route == "/api/profile/import":
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0 or length > 100 * 1024 * 1024:
+                    self._send_json({"error": "Invalid upload size (max 100 MB)."}, status=400)
+                    return
+                raw = self.rfile.read(length)
+                fname = self.headers.get("X-Filename", "") or (qs.get("filename") or [""])[0]
+                ok, res = import_profile_archive(raw, fname)
+                if not ok:
+                    self._send_json(res, status=400)
+                    return
+                state.profile = res["profile"]
+                state.profile_exists = True
+                diff = state.refresh_profile_diff()
+                self._send_json({
+                    "ok": True,
+                    "format": res.get("format", "zip"),
+                    "imported_assets": res.get("imported_assets", 0),
+                    "profile": state.profile,
+                    "profile_diff": diff,
+                })
+                return
+
+            if route == "/api/profile/upload-asset":
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0 or length > 25 * 1024 * 1024:
+                    self._send_json({"error": "Invalid image size (max 25 MB)."}, status=400)
+                    return
+                raw = self.rfile.read(length)
+                kind = (qs.get("kind") or ["wallpaper"])[0]
+                uname = (qs.get("username") or ["user"])[0]
+                fname = self.headers.get("X-Filename", "") or (qs.get("filename") or ["image.jpg"])[0]
+                ok, res = import_profile_asset(kind, uname, raw_bytes=raw, filename=fname)
+                self._send_json(res, status=200 if ok else 400)
+                return
+
             try:
                 body = self._read_json()
             except Exception as exc:
                 self._send_json({"error": f"Invalid JSON: {exc}"}, status=400)
+                return
+
+            if route == "/api/profile":
+                state.profile = save_profile(body, merge_existing=True)
+                state.profile_exists = True
+                diff = state.refresh_profile_diff()
+                self._send_json({"ok": True, "profile": state.profile, "profile_diff": diff})
+                return
+
+            if route == "/api/profile/import-asset":
+                ok, res = import_profile_asset(
+                    body.get("kind", "wallpaper"),
+                    body.get("username", "user"),
+                    source_path=body.get("source_path", ""),
+                )
+                self._send_json(res, status=200 if ok else 400)
                 return
 
             if route == "/api/scan":
@@ -5930,7 +6823,8 @@ def make_handler(state: CrossOSState):
                     body.get("display_name", ""),
                 )
                 state.users = list_local_users()
-                self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                diff = state.refresh_profile_diff()
+                self._send_json({"ok": ok, "message": msg, "users": state.users, "profile_diff": diff}, status=200 if ok else 400)
                 return
 
             if route == "/api/users/set-display-name":
@@ -5956,7 +6850,8 @@ def make_handler(state: CrossOSState):
                     body.get("wallpaper_path", ""),
                     state.users,
                 )
-                self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+                diff = state.refresh_profile_diff()
+                self._send_json({"ok": ok, "message": msg, "profile_diff": diff}, status=200 if ok else 400)
                 return
 
             if route == "/api/users/set-avatar":
@@ -5969,7 +6864,8 @@ def make_handler(state: CrossOSState):
                 )
                 if ok:
                     state.users = list_local_users()
-                self._send_json({"ok": ok, "message": msg, "users": state.users}, status=200 if ok else 400)
+                diff = state.refresh_profile_diff()
+                self._send_json({"ok": ok, "message": msg, "users": state.users, "profile_diff": diff}, status=200 if ok else 400)
                 return
 
             if route == "/api/users/apply-privacy":
@@ -5980,7 +6876,8 @@ def make_handler(state: CrossOSState):
                     body.get("privacy_options") or [],
                     state.users,
                 )
-                self._send_json({"ok": ok, "message": msg}, status=200 if ok else 400)
+                diff = state.refresh_profile_diff()
+                self._send_json({"ok": ok, "message": msg, "profile_diff": diff}, status=200 if ok else 400)
                 return
 
             if route == "/api/upgrade-all":
